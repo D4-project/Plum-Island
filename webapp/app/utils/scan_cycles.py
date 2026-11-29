@@ -12,7 +12,7 @@ This module only derives cycle metadata from that state:
 
 import logging
 
-from sqlalchemy import and_, exists, func, text
+from sqlalchemy import and_, exists, func, or_, text
 
 from .. import db
 from ..models import (
@@ -28,6 +28,31 @@ from .timeutils import utcnow_naive
 
 SCANPROFILE_CYCLES_RETAINED = 2
 logger = logging.getLogger("flask_appbuilder")
+
+
+def dispatchable_profile_filter():
+    """Restrict waiting jobs to enabled profiles and current search cycles."""
+    current_filter = exists().where(
+        and_(
+            ScanProfiles.id == Jobs.scanprofile_id,
+            ScanProfiles.scan_enabled.is_(True),
+            ScanProfileCycles.id == Jobs.scanprofile_cycle_id,
+            ScanProfileCycles.scanprofile_id == ScanProfiles.id,
+            ScanProfileCycles.filter_revision == ScanProfiles.filter_revision,
+        )
+    )
+    ordinary_profile = exists().where(
+        and_(
+            ScanProfiles.id == Jobs.scanprofile_id,
+            ScanProfiles.scan_enabled.is_(True),
+            or_(
+                ScanProfiles.apply_to_all.is_(True),
+                ScanProfiles.search_query.is_(None),
+                ScanProfiles.search_query == "",
+            ),
+        )
+    )
+    return or_(Jobs.scanprofile_id.is_(None), ordinary_profile, current_filter)
 
 
 def get_current_max_target_id():

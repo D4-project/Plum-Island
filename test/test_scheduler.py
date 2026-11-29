@@ -1276,6 +1276,110 @@ class StalledJobWatchdogTest(TestCase):
 
         self.assertEqual([profile.id for profile in rotated], [1, 2, 9])
 
+    def _run_queue_refill_fixture(self, masscan_due, queued_tool, elapsed):
+        """Run one scheduler tick using real SQL queues and simulated time."""
+        models = importlib.import_module("app.models")
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        models.Model.metadata.create_all(engine)
+        config = {
+            "scheduler_profile_cursor_id": 0,
+            "SCHEDULER_QUEUE_TARGET_JOBS_PER_PROFILE": 6,
+            "SCHEDULER_QUEUE_STATE_BATCH_SIZE": 1,
+            "SCHEDULER_QUEUE_MAX_NEW_JOBS_PER_TICK": 4,
+            "SCHEDULER_QUEUE_TIME_BUDGET_SECONDS": 45,
+        }
+        with sessionmaker(bind=engine)() as session:
+            port = models.Ports(
+                value=443, name="https", proto=models.Protos(value="tcp", name="tcp")
+            )
+            for tool, priority, due in (("nmap", 4, 6), ("masscan", 2, masscan_due)):
+                profile = models.ScanProfiles(
+                    name=tool,
+                    scan_tool=tool,
+                    priority=priority,
+                    scan_enabled=True,
+                    scan_cycle_minutes=60,
+                )
+                profile.ports.append(port)
+                profile.targets.extend(
+                    models.Targets(value=f"{tool}-{index}.example.org")
+                    for index in range(due)
+                )
+                session.add(profile)
+            session.add(
+                models.Bots(
+                    uid=str(uuid.uuid4()),
+                    ip="192.0.2.10",
+                    country="LU",
+                    device_model="test",
+                    system_version="test",
+                    agent_version="test",
+                    has_masscan=True,
+                    masscan_ipv4=True,
+                )
+            )
+            if queued_tool:
+                session.add_all(
+                    models.Jobs(
+                        uid=str(uuid.uuid4()),
+                        job="queued.example.org",
+                        scan_tool=queued_tool,
+                        scan_family="ipv6" if queued_tool == "masscan" else None,
+                    )
+                    for _ in range(6)
+                )
+            session.commit()
+
+            clock = SimpleNamespace(now=0)
+            stage_jobs = self.scheduler._stage_jobs_for_profile
+
+            def stage_at_time(profile, *args, **kwargs):
+                """Charge simulated time to the Nmap stage."""
+                if profile.scan_tool == "nmap":
+                    clock.now = elapsed
+                return stage_jobs(profile, *args, **kwargs)
+
+            with (
+                mock.patch.object(self.scheduler.db, "session", session),
+                mock.patch.dict(self.scheduler.db.app.config, config),
+                mock.patch.object(
+                    self.scheduler, "_should_run_orphan_state_release", return_value=False
+                ),
+                mock.patch.object(
+                    self.scheduler, "_stage_jobs_for_profile", side_effect=stage_at_time
+                ),
+                mock.patch.object(
+                    self.scheduler.time, "perf_counter", side_effect=lambda: clock.now
+                ),
+            ):
+                summary = self.scheduler.task_create_jobs()
+            created = (
+                session.query(models.Jobs.scan_tool)
+                .filter(models.Jobs.scanprofile_id.isnot(None))
+                .order_by(models.Jobs.id)
+                .all()
+            )
+            return [tool for (tool,) in created], summary
+
+    def test_queue_refill_shares_jobs_and_time_between_scanners(self):
+        """Both eligible scanners get a turn and unused budget can be reused."""
+        both = ["nmap", "nmap", "masscan", "masscan"]
+        for case, masscan_due, queued_tool, elapsed, expected in (
+            ("both empty", 6, None, 0, both),
+            ("masscan empty", 6, "nmap", 0, ["masscan"] * 4),
+            ("masscan IPv6 jobs with an IPv4 agent", 6, "masscan", 0, both),
+            ("masscan idle", 0, None, 0, ["nmap"] * 4),
+            ("nmap time slice", 6, None, 23, ["nmap"] + ["masscan"] * 3),
+        ):
+            with self.subTest(case=case):
+                created, summary = self._run_queue_refill_fixture(
+                    masscan_due, queued_tool, elapsed
+                )
+                self.assertEqual(created, expected)
+                self.assertEqual(summary["jobs_created"], 4)
+                self.assertEqual(summary["profiles_with_jobs"], len(set(expected)))
+
     def test_queue_generation_yields_after_one_committed_profile_batch(self):
         """An expired time budget preserves completed work and defers the rest."""
         profiles = [
@@ -1327,7 +1431,7 @@ class StalledJobWatchdogTest(TestCase):
                     config_values[name], minimum
                 ),
             ), mock.patch.object(
-                self.scheduler, "_get_waiting_job_counts_by_profile", return_value={}
+                self.scheduler, "_get_waiting_job_counts", return_value=({}, {})
             ), mock.patch.object(
                 self.scheduler, "_serialize_profile_ports", return_value="80"
             ), mock.patch.object(
@@ -1409,7 +1513,7 @@ class StalledJobWatchdogTest(TestCase):
                     config_values[name], minimum
                 ),
             ), mock.patch.object(
-                self.scheduler, "_get_waiting_job_counts_by_profile", return_value={}
+                self.scheduler, "_get_waiting_job_counts", return_value=({}, {})
             ), mock.patch.object(
                 self.scheduler, "_serialize_profile_ports", return_value="80"
             ), mock.patch.object(

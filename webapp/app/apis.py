@@ -29,7 +29,7 @@ from flask_appbuilder.api import API_RESULT_RES_KEY, BaseApi, expose, safe, prot
 from flask_appbuilder.filemanager import FileManager
 from flask import request
 
-from sqlalchemy import and_, exists, func, distinct, false, or_
+from sqlalchemy import and_, func, distinct, false, or_
 from sqlalchemy.exc import IntegrityError, NoResultFound
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import check_password_hash
@@ -61,7 +61,7 @@ from .utils.index_activity import prioritized_search
 from .utils.result_parser import port_protocol_values
 from .utils.tagrules import normalize_tags
 from .utils.timeutils import utcnow_naive, ensure_utc_naive
-from .utils.scan_cycles import reconcile_scanprofile_cycle
+from .utils.scan_cycles import dispatchable_profile_filter, reconcile_scanprofile_cycle
 from .utils.network_enrichment import request_network_refresh
 from .views import SearchFilterUnavailable, TargetsView, validate_profile_search_query
 
@@ -452,31 +452,6 @@ def _compatible_job_filter(bot):
     return or_(*predicates) if predicates else false()
 
 
-def _dispatchable_profile_filter():
-    """Reject jobs belonging to disabled profiles or stale search cycles."""
-    current_filter = exists().where(
-        and_(
-            ScanProfiles.id == Jobs.scanprofile_id,
-            ScanProfiles.scan_enabled.is_(True),
-            ScanProfileCycles.id == Jobs.scanprofile_cycle_id,
-            ScanProfileCycles.scanprofile_id == ScanProfiles.id,
-            ScanProfileCycles.filter_revision == ScanProfiles.filter_revision,
-        )
-    )
-    ordinary_profile = exists().where(
-        and_(
-            ScanProfiles.id == Jobs.scanprofile_id,
-            ScanProfiles.scan_enabled.is_(True),
-            or_(
-                ScanProfiles.apply_to_all.is_(True),
-                ScanProfiles.search_query.is_(None),
-                ScanProfiles.search_query == "",
-            ),
-        )
-    )
-    return or_(Jobs.scanprofile_id.is_(None), ordinary_profile, current_filter)
-
-
 def _claim_job_for_bot(job_id, bot, now, attempt_uid=None):
     """
     Atomically claim one queued job.
@@ -491,7 +466,7 @@ def _claim_job_for_bot(job_id, bot, now, attempt_uid=None):
             Jobs.active == False,
             Jobs.finished == False,
             _compatible_job_filter(bot),
-            _dispatchable_profile_filter(),
+            dispatchable_profile_filter(),
         )
         .update(
             {
@@ -553,7 +528,7 @@ def _get_available_job_priorities(bot):
             Jobs.active == False,
             Jobs.finished == False,
             _compatible_job_filter(bot),
-            _dispatchable_profile_filter(),
+            dispatchable_profile_filter(),
         )
         .distinct()
         .all()
@@ -940,7 +915,7 @@ class Api(BaseApi):
                     Jobs.finished == False,
                     Jobs.priority == prio,
                     _compatible_job_filter(job_bot),
-                    _dispatchable_profile_filter(),
+                    dispatchable_profile_filter(),
                 )
                 .order_by(Jobs.job_creation.asc())  # oldest first
                 .first()

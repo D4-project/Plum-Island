@@ -85,6 +85,7 @@ from .utils.timeutils import utcnow_aware, utcnow_naive
 from .utils.filtered_scans import prepare_cycle, start_due_cycle
 from .utils.filtered_work import FilteredWorkStore
 from .utils.scan_cycles import (
+    dispatchable_profile_filter,
     get_current_max_target_id,
     get_or_create_running_cycle,
     get_running_scanprofile_cycle,
@@ -909,22 +910,79 @@ def _sync_missing_scan_states(deadline=None):
     return inserted_states
 
 
-def _get_waiting_job_counts_by_profile():
-    """
-    Return queued job counts keyed by scanprofile id.
-    """
-    waiting_counts = defaultdict(int)
-    rows = db.session.execute(text("""
-            SELECT scanprofile_id, COUNT(*) AS waiting_jobs
-              FROM jobs
-             WHERE active = 0
-               AND finished = 0
-               AND scanprofile_id IS NOT NULL
-             GROUP BY scanprofile_id
-            """)).fetchall()
-    for scanprofile_id, waiting_jobs in rows:
-        waiting_counts[scanprofile_id] = waiting_jobs
-    return waiting_counts
+def _get_waiting_job_counts():
+    """Count waiting jobs by profile and scanner from one grouped query."""
+    by_profile = defaultdict(int)
+    by_tool = defaultdict(int)
+    masscan_families = {}
+    rows = (
+        db.session.query(
+            Jobs.scanprofile_id,
+            Jobs.scan_tool,
+            Jobs.scan_family,
+            Jobs.detect_protocol,
+            func.count(),
+        )
+        .filter(
+            Jobs.active.is_(False),
+            Jobs.finished.is_(False),
+            dispatchable_profile_filter(),
+        )
+        .group_by(
+            Jobs.scanprofile_id, Jobs.scan_tool, Jobs.scan_family, Jobs.detect_protocol
+        )
+        .all()
+    )
+    for profile_id, tool, family, detect_protocol, count in rows:
+        if tool == "masscan":
+            if detect_protocol not in masscan_families:
+                masscan_families[detect_protocol] = _available_masscan_families(
+                    detect_protocol
+                )
+            if family not in masscan_families[detect_protocol]:
+                continue
+        if profile_id is not None:
+            by_profile[profile_id] += count
+        by_tool[tool or "nmap"] += count
+    return by_profile, by_tool
+
+
+def _queue_fill_visits(profiles, waiting_by_tool, queue_target, max_jobs):
+    """Visit the shortest queue first without giving it the entire tick."""
+    indexed = list(enumerate(profiles, start=1))
+    normal = [(index, profile, False) for index, profile in indexed]
+    enabled_tools = dict.fromkeys(
+        getattr(profile, "scan_tool", None) or "nmap"
+        for profile in profiles
+        if profile.scan_enabled
+    )
+    if len(enabled_tools) < 2 or not _available_masscan_families():
+        return normal, 0
+
+    low_tools = sorted(
+        (tool for tool in enabled_tools if waiting_by_tool.get(tool, 0) < queue_target),
+        key=lambda tool: waiting_by_tool.get(tool, 0),
+    )
+    if not low_tools:
+        return normal, 0
+
+    first_tool = low_tools[0]
+    first = [
+        item
+        for item in normal
+        if item[1].scan_enabled
+        and (getattr(item[1], "scan_tool", None) or "nmap") == first_tool
+    ]
+    first_ids = {profile.id for _, profile, _ in first}
+    others = [item for item in normal if item[1].id not in first_ids]
+    if len(low_tools) == 1 or max_jobs == 1:
+        return first + others, 0
+
+    # Let the first scanner use at most half this tick until the other has
+    # had a turn. Revisit it with any capacity the other scanner leaves unused.
+    limit = min(max_jobs // 2, queue_target - waiting_by_tool.get(first_tool, 0))
+    refill = [(index, profile, True) for index, profile, _ in first]
+    return refill + others + first, limit
 
 
 def _rotate_profiles_for_tick(profiles):
@@ -1710,6 +1768,8 @@ def task_create_jobs():
       same SQLite writer transaction.
     - Loads scan profiles by priority, then resumes after the last profile
       processed by the previous tick so the same profiles are not always first.
+    - Refills the shorter scanner queue first when it falls below the target.
+      If both need work, reserves half the tick for the other scanner.
     - For each eligible profile, computes the waiting-job deficit:
       `queue_target - waiting_before`.
     - Converts that job deficit into an item load budget. A job should contain
@@ -1805,7 +1865,7 @@ def task_create_jobs():
         .order_by(ScanProfiles.priority.desc(), ScanProfiles.id.asc())
         .all()
     )
-    waiting_counts = _get_waiting_job_counts_by_profile()
+    waiting_counts, waiting_by_tool = _get_waiting_job_counts()
     now = utcnow_naive()
     logger.debug(
         "Create Job TASK debug: loaded queue metadata in %.2fs (profiles=%s, queued_profiles=%s)",
@@ -1815,6 +1875,9 @@ def task_create_jobs():
     )
     # Simple rotation: the next tick resumes after the last processed profile.
     profiles = _rotate_profiles_for_tick(profiles)
+    visits, refill_job_limit = _queue_fill_visits(
+        profiles, waiting_by_tool, queue_target, max_new_jobs_per_tick
+    )
 
     # End-of-tick counters used only for logs and the returned summary.
     totals = {
@@ -1825,61 +1888,70 @@ def task_create_jobs():
     skipped_jobs = 0
     skipped_states = 0
     deferred_states = 0
-    profiles_with_jobs = 0
+    profiles_with_jobs = set()
     profiles_without_ports = 0
     profiles_without_cycle = 0
     profiles_already_full = 0
     profiles_without_due_states = 0
-    budget_exhausted = False
-    time_budget_exhausted = False
     profile_summaries = []
     last_processed_profile_id = 0
-    stop_queue_fill = False
     queue_batches_attempted = 0
+    exhausted_profiles = set()
 
     fill_started = time.perf_counter()
-    for profile_index, profile in enumerate(profiles, start=1):
-        jobs_created_so_far = totals["range_jobs"] + totals["host_jobs"]
+    refill_deadline = (fill_started + generation_deadline) / 2
+    for profile_index, profile, refilling in visits:
+        jobs_created_so_far = totals["range_jobs"] + totals["host_jobs"] + skipped_jobs
+        if jobs_created_so_far >= max_new_jobs_per_tick:
+            break
         if _queue_time_budget_reached(
             generation_deadline,
             max(jobs_created_so_far, queue_batches_attempted),
         ):
-            time_budget_exhausted = True
             break
-        last_processed_profile_id = profile.id
 
-        if not profile.scan_enabled:
+        if not profile.scan_enabled or profile.id in exhausted_profiles:
             continue
+        job_ceiling = refill_job_limit if refilling else max_new_jobs_per_tick
+        profile_deadline = refill_deadline if refilling else generation_deadline
+        if jobs_created_so_far >= job_ceiling or (
+            refilling and _queue_time_budget_reached(profile_deadline, queue_batches_attempted)
+        ):
+            continue
+        last_processed_profile_id = profile.id
 
         if getattr(profile, "search_query", None) and not profile.apply_to_all:
             waiting_before = waiting_counts.get(profile.id, 0)
             queue_deficit = min(
                 queue_target - waiting_before,
-                max_new_jobs_per_tick - (totals["range_jobs"] + totals["host_jobs"]),
+                job_ceiling - jobs_created_so_far,
             )
             scan_cycle = get_running_scanprofile_cycle(profile.id)
             if (
                 queue_deficit <= 0
+                or time.perf_counter() >= profile_deadline
                 or scan_cycle is None
                 or scan_cycle.filter_revision != profile.filter_revision
                 or scan_cycle.preparation_status not in {"ready", "queued"}
             ):
                 continue
+            queue_batches_attempted += 1
             created = _stage_filtered_jobs(
                 profile,
                 scan_cycle,
                 _serialize_profile_nses(profile),
                 queue_deficit,
-                deadline=generation_deadline,
+                deadline=profile_deadline,
             )
             db.session.commit()
             if scan_cycle.preparation_status == "queued":
                 reconcile_scanprofile_cycle(profile.id, cycle=scan_cycle)
                 db.session.commit()
+                exhausted_profiles.add(profile.id)
             totals["host_jobs"] += created
             waiting_counts[profile.id] = waiting_before + created
             if created:
-                profiles_with_jobs += 1
+                profiles_with_jobs.add(profile.id)
             continue
 
         # Step 5: skip profiles that cannot produce executable Nmap jobs.
@@ -2012,17 +2084,13 @@ def task_create_jobs():
                 totals["range_jobs"] + totals["host_jobs"] + skipped_jobs
             )
             if _queue_time_budget_reached(
-                generation_deadline,
+                profile_deadline,
                 max(jobs_created_so_far, queue_batches_attempted),
             ):
-                time_budget_exhausted = True
-                stop_queue_fill = True
                 break
 
-            jobs_available = max_new_jobs_per_tick - jobs_created_so_far
+            jobs_available = job_ceiling - jobs_created_so_far
             if jobs_available <= 0:
-                budget_exhausted = True
-                stop_queue_fill = True
                 break
 
             job_limit = min(queue_deficit, jobs_available)
@@ -2044,6 +2112,7 @@ def task_create_jobs():
             queue_batches_attempted += 1
             due_elapsed = time.perf_counter() - due_started
             if not due_states:
+                exhausted_profiles.add(profile.id)
                 if profile_counts["range_jobs"] + profile_counts["host_jobs"] == 0:
                     profiles_without_due_states += 1
                 logger.debug(
@@ -2095,7 +2164,7 @@ def task_create_jobs():
             # the explicit commit immediately following this block.
             stage_started = time.perf_counter()
             ready_states, unannounced_states, deferred = _prepare_routing_states(
-                due_states, generation_deadline
+                due_states, profile_deadline
             )
             excluded_state_ids.update(deferred)
             deferred_states += len(deferred)
@@ -2192,21 +2261,9 @@ def task_create_jobs():
             waiting_before = waiting_after
             queue_deficit = queue_target - waiting_after
 
-            jobs_created_so_far = (
-                totals["range_jobs"] + totals["host_jobs"] + skipped_jobs
-            )
-            if jobs_created_so_far >= max_new_jobs_per_tick:
-                budget_exhausted = True
-                stop_queue_fill = True
-                break
-            if _queue_time_budget_reached(generation_deadline, jobs_created_so_far):
-                time_budget_exhausted = True
-                stop_queue_fill = True
-                break
-
         profile_job_count = profile_counts["range_jobs"] + profile_counts["host_jobs"]
         if profile_job_count > 0:
-            profiles_with_jobs += 1
+            profiles_with_jobs.add(profile.id)
             profile_summaries.append(
                 f"{profile.name}={profile_job_count}"
                 f"(range:{profile_counts['range_jobs']},"
@@ -2215,14 +2272,13 @@ def task_create_jobs():
                 f"queued:{waiting_counts[profile.id]})"
             )
 
-        if stop_queue_fill:
-            break
-
-    if not time_budget_exhausted and _queue_time_budget_reached(
+    total_jobs_created = totals["range_jobs"] + totals["host_jobs"]
+    jobs_charged = total_jobs_created + skipped_jobs
+    budget_exhausted = jobs_charged >= max_new_jobs_per_tick
+    time_budget_exhausted = _queue_time_budget_reached(
         generation_deadline,
-        max(totals["range_jobs"] + totals["host_jobs"], queue_batches_attempted),
-    ):
-        time_budget_exhausted = True
+        max(jobs_charged, queue_batches_attempted),
+    )
 
     logger.debug(
         "Create Job TASK debug: queue fill completed in %.2fs",
@@ -2233,7 +2289,6 @@ def task_create_jobs():
         db.app.config["scheduler_profile_cursor_id"] = last_processed_profile_id
 
     # Step 15: build a compact summary for logs and observability.
-    total_jobs_created = totals["range_jobs"] + totals["host_jobs"]
     summary_log = (
         "Create Job TASK: %s jobs created across %s profiles (%s range, %s host); "
         "%s target/profile states scheduled; queue_target=%s; state_batch=%s; "
@@ -2245,7 +2300,7 @@ def task_create_jobs():
     )
     summary_args = (
         total_jobs_created,
-        profiles_with_jobs,
+        len(profiles_with_jobs),
         totals["range_jobs"],
         totals["host_jobs"],
         totals["scheduled_states"],
@@ -2283,7 +2338,7 @@ def task_create_jobs():
         "unannounced_states_completed": skipped_states,
         "routing_states_deferred": deferred_states,
         "profiles_total": len(profiles),
-        "profiles_with_jobs": profiles_with_jobs,
+        "profiles_with_jobs": len(profiles_with_jobs),
         "profiles_full": profiles_already_full,
         "profiles_without_due_states": profiles_without_due_states,
         "profiles_without_ports": profiles_without_ports,
