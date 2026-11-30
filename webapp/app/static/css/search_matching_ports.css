@@ -1,6 +1,6 @@
 .search-ip-address {
     display: inline-flex;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
     flex-direction: column;
     align-items: flex-start;
     gap: 4px;
@@ -13,15 +13,21 @@
 }
 
 .search-ip-matching-ports {
-    flex: 0 1 auto;
-    min-width: 0;
-    max-width: 13rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    max-width: 100%;
+}
+
+.search-ip-matching-ports[hidden] {
+    display: none;
+}
+
+.search-ip-matching-port {
     padding: 1px 5px;
     border: 1px solid var(--plum-border, #d9e2eb);
     border-radius: 4px;
     color: var(--plum-muted, #455e75);
     font-size: 0.8em;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }

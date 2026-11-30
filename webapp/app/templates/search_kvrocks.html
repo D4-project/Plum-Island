@@ -210,9 +210,13 @@ function updateIpTimestamps(ip, timestampData) {
 function renderMatchingPorts(ip, ports) {
     const target = document.querySelector(`[data-search-ip-matching-ports="${CSS.escape(ip)}"]`);
     if (!target) return;
-    target.textContent = ports.slice(0, 3).map(port => `TCP/${port}`).join(", ");
-    if (ports.length > 3) target.textContent += ` +${ports.length - 3}`;
-    target.title = ports.map(port => `TCP/${port}`).join(", ");
+    target.replaceChildren();
+    for (const port of ports) {
+        const label = document.createElement('span');
+        label.className = 'search-ip-matching-port';
+        label.textContent = `TCP/${port}`;
+        target.appendChild(label);
+    }
     target.hidden = !ports.length;
 }
 
