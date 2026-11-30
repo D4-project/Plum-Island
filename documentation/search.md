@@ -395,7 +395,7 @@ export and downloads `resolved_ips.csv` when complete.
 The UTF-8 CSV has five columns, one row per distinct matching IP:
 
 ```csv
-IP,Port,last seen,ptr,uniq(pdns + fqdn_requested)
+IP,Port,last seen,ptr,FQDNS
 192.0.2.10,"80, 443",2026-09-14 14:43:07,ptr.example.org,"one.example.org,two.example.org"
 ```
 
@@ -409,7 +409,7 @@ IP,Port,last seen,ptr,uniq(pdns + fqdn_requested)
   Names are normalized, deduplicated and sorted in one comma-separated cell;
   requested/generic hostnames and scans outside the search are excluded.
   IPv4 and IPv6 are supported. No stored PTR means an empty cell.
-- `uniq(pdns + fqdn_requested)` combines deduplicated, sorted hostnames from
+- `FQDNS` combines deduplicated, sorted hostnames from
   CIRCL A/AAAA records and requested hostnames from matching observations.
   Plum filters the returned records using the same resolved search dates
   (including `since`): `time_first <= to_ts` and `time_last >= from_ts`, inclusive.

@@ -1,0 +1,18 @@
+#ip-latest-ptr:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.ip-latest-ptr-name {
+    font-size: 0.85em;
+    overflow-wrap: anywhere;
+}
+
+.ip-latest-ptr-labels {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}

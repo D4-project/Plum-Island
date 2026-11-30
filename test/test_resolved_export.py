@@ -137,7 +137,7 @@ class ResolvedCsvTest(unittest.TestCase):
         for call in pdns.call_args_list:
             self.assertEqual(call.args[3], TIME_RANGE)
         rows = list(csv.reader(io.StringIO(output.getvalue())))
-        self.assertEqual(rows[0], ["IP", "Port", "last seen", "ptr", "uniq(pdns + fqdn_requested)"])
+        self.assertEqual(rows[0], ["IP", "Port", "last seen", "ptr", "FQDNS"])
         self.assertEqual([row[0] for row in rows[1:]], ["192.0.2.2", IP, V6])
         self.assertEqual(
             rows[2],

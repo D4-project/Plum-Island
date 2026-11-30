@@ -114,6 +114,7 @@ from .utils.filtered_scans import (
 )
 from .utils.scan_ports import DIRECT_PORT_FIELDS, proven_indexed_ports, read_scan_ports
 from .utils.scan_port_backfill import scan_port_backfill_status
+from ptrclassify import PTRClassifier
 from .utils.search_timestamps import search_timestamps
 from .utils.resolved_export import write_resolved_csv
 from .utils.report_query import validate_report_query
@@ -164,6 +165,7 @@ from .utils.timeutils import ensure_utc_naive, utcnow_iso, utcnow_naive
 from . import appbuilder, db
 
 logger = logging.getLogger("flask_appbuilder")
+ptr_classifier = PTRClassifier()
 EXPORT_JOB_STATES = {}
 EXPORT_JOB_STATES_LOCK = threading.Lock()
 RESOLVED_EXPORT_SLOTS = threading.BoundedSemaphore(2)
@@ -3247,6 +3249,42 @@ class IPDetailView(BaseView):
         ]
         selected.sort(key=lambda uid: (-(timestamps[uid].get("last_seen") or -1), uid))
         return timestamps, choices, selected
+
+    @expose("/<string:ip>/ptr")
+    @has_access
+    @permission_name("detail")
+    @prioritized_search
+    def latest_ptr(self, ip):
+        """Classify the most recently observed PTR across the IP's history."""
+        if not is_valid_ip(ip):
+            return jsonify(error="Invalid IP"), 400
+        indexer = KVrocksIndexer(
+            db.app.config["KVROCKS_HOST"], db.app.config["KVROCKS_PORT"]
+        )
+        timestamps = indexer.get_timestamp_for_ip(ip)
+        uids = [uid for uid in timestamps if uid not in ("min_seen", "max_seen")]
+        uids.sort(key=lambda uid: (-(timestamps[uid].get("last_seen") or -1), uid))
+        index = client.index("plum")
+        for offset in range(0, len(uids), BATCH_SIZE):
+            batch = uids[offset : offset + BATCH_SIZE]
+            response = index.get_documents(
+                {"ids": batch, "fields": ["id", "body.hostnames"], "limit": len(batch)}
+            )
+            documents = {
+                str(
+                    document.get("id") if isinstance(document, dict) else document.id
+                ): (document if isinstance(document, dict) else vars(document))
+                for document in response.results
+            }
+            for uid in batch:
+                body = documents.get(uid, {}).get("body") or {}
+                ptrs, _resolved = self._extract_hostname_details(body.get("hostnames"))
+                if ptrs:
+                    ptr = ptrs[0]
+                    return jsonify(
+                        ptr=ptr, labels=ptr_classifier.classify(ptr).values()
+                    )
+        return jsonify(ptr=None, labels=[])
 
     @expose("/<string:ip>/observation/<string:uid>")
     @has_access

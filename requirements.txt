@@ -11,6 +11,7 @@ dnspython>=2.8.0
 pybgpranking2>=2.0.2
 pyipasnhistory>=0.1
 nmap2json>=2611.5
+ptrclassify>=0.3.0,<0.4
 rich
 reportlab>=4.0.0
 -e ./webapp/tags

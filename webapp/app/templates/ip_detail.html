@@ -1,10 +1,16 @@
 {% extends "ip_detail_fragment_base.html" if fragment else "appbuilder/base.html" %}
 {% import 'appbuilder/general/lib.html' as lib %}
 
+{% block head_css %}
+{{ super() }}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ip_latest_ptr.css') }}">
+{% endblock %}
+
 {% block head_js %}
 {{ super() }}
 {% include 'scan_report_assets.html' %}
 <script src="{{ url_for('static', filename='js/ip_observation_details.js') }}" nonce="{{ baselib.get_nonce() }}" defer></script>
+<script src="{{ url_for('static', filename='js/ip_latest_ptr.js') }}" nonce="{{ baselib.get_nonce() }}" defer></script>
 {% endblock %}
 
 {% macro render_ip_tag(tag) -%}
@@ -483,6 +489,10 @@
             <button type="button" id="ip-copy-button" class="ip-quick-link" title="Copy IP" aria-label="Copy IP">
                 <i class="fa-regular fa-copy" aria-hidden="true"></i>
             </button>
+        </div>
+        <div id="ip-latest-ptr" data-ptr-url="{{ url_for('IPDetailView.latest_ptr', ip=ip) }}" hidden>
+            <span class="ip-latest-ptr-name"></span>
+            <span class="ip-latest-ptr-labels" aria-label="PTR classification"></span>
         </div>
         {% block scan_summary %}
         <div id="ip-scan-summary">

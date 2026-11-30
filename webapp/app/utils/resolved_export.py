@@ -9,7 +9,7 @@ from .pdns_resolve import normalize_hostname
 from .reports import collect_report_ptr_fqdns
 from .enrichment_cache import passive_dns as cached_passive_dns, passive_dns_enabled
 
-CSV_HEADER = ("IP", "Port", "last seen", "ptr", "uniq(pdns + fqdn_requested)")
+CSV_HEADER = ("IP", "Port", "last seen", "ptr", "FQDNS")
 
 
 def csv_cell(value):
