@@ -1150,12 +1150,16 @@ function renderSearchChunk(data, baseIndex, hitsDiv, query) {
         const title = document.createElement('h4');
         title.className = 'panel-title';
 
+        const addressBlock = document.createElement('span');
+        addressBlock.className = 'search-ip-address';
+        title.appendChild(addressBlock);
+
         const collapseLink = document.createElement('a');
         collapseLink.className = 'ip-address-link';
         collapseLink.href = detailUrl;
         collapseLink.title = `Open details for ${ipLabel}`;
         collapseLink.textContent = ipLabel;
-        title.appendChild(collapseLink);
+        addressBlock.appendChild(collapseLink);
 
         const detailLink = document.createElement('a');
         detailLink.className = 'ip-detail-link';
@@ -1186,7 +1190,7 @@ function renderSearchChunk(data, baseIndex, hitsDiv, query) {
         matchingPorts.dataset.searchIpMatchingPorts = ipLabel;
         matchingPorts.setAttribute('aria-label', 'Matching TCP ports');
         matchingPorts.hidden = true;
-        title.appendChild(matchingPorts);
+        addressBlock.appendChild(matchingPorts);
 
         const tagContainer = document.createElement('span');
         tagContainer.className = 'search-ip-tags';

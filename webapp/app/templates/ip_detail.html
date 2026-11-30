@@ -662,10 +662,7 @@
                 </div>
                 <div id="ip-raw-{{ port_idx }}-{{ loop.index0 }}" class="ip-raw-report" hidden></div>
                 {% if observation.details_url %}
-                <details data-observation-details="{{ observation.details_url }}">
-                    <summary>Observation details</summary>
-                    <div role="status" data-observation-detail-content></div>
-                </details>
+                <div data-observation-details="{{ observation.details_url }}" role="status"></div>
                 {% else %}
                     {% include "ip_observation_details.html" %}
                 {% endif %}
@@ -1159,6 +1156,7 @@
                 portTimelines = window.PlumPortTimeline
                     ? window.PlumPortTimeline.mount(document) : null;
                 document.querySelectorAll('.ip-port-card').forEach(updatePortSiteLink);
+                if (window.PlumObservationDetails) window.PlumObservationDetails.loadActive(document);
             }
         });
     }

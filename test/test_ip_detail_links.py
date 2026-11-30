@@ -365,6 +365,18 @@ class IpDetailLinksTest(unittest.TestCase):
             text=True,
         )
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for observation checks")
+    def test_observation_details_load_on_selection(self):
+        """Load the selected observations and allow failed requests to be retried."""
+        subprocess.run(
+            [shutil.which("node"), str(Path(__file__).with_name("ip_observation_details_ui.js"))],
+            cwd=ROOT,
+            check=True,
+            timeout=20,
+            capture_output=True,
+            text=True,
+        )
+
     @unittest.skipUnless(shutil.which("node"), "Node.js required for timeline checks")
     def test_port_timelines(self):
         """Exercise shared-scale layout and DOM interactions without backends."""

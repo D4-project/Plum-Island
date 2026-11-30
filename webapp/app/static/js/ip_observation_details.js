@@ -1,19 +1,43 @@
-document.addEventListener("toggle", async (event) => {
-    const detail = event.target;
-    if (!detail.matches?.("[data-observation-details]") || !detail.open || detail.dataset.state) return;
-    const content = detail.querySelector("[data-observation-detail-content]");
-    detail.dataset.state = "loading";
-    content.textContent = "Loading observation…";
-    try {
-        const response = await fetch(detail.dataset.observationDetails, {cache: "no-store"});
-        if (!response.ok || response.redirected) throw new Error("Unavailable");
-        const fragment = new DOMParser().parseFromString(await response.text(), "text/html")
-            .querySelector("[data-observation-detail-fragment]");
-        if (!fragment) throw new Error("Invalid observation");
-        content.replaceChildren(document.importNode(fragment, true));
-        detail.dataset.state = "loaded";
-    } catch (_error) {
-        content.textContent = "Unable to load this observation. Reopen to retry.";
-        delete detail.dataset.state;
+(function (root) {
+    'use strict';
+
+    async function load(content) {
+        if (!content || content.dataset.state) return;
+        content.dataset.state = 'loading';
+        content.textContent = 'Loading observation…';
+        try {
+            const response = await root.fetch(content.dataset.observationDetails, {cache: 'no-store'});
+            if (!response.ok || response.redirected) throw new Error('Unavailable');
+            const fragment = new root.DOMParser().parseFromString(await response.text(), 'text/html')
+                .querySelector('[data-observation-detail-fragment]');
+            if (!fragment) throw new Error('Invalid observation');
+            content.replaceChildren(content.ownerDocument.importNode(fragment, true));
+            content.dataset.state = 'loaded';
+        } catch (_error) {
+            delete content.dataset.state;
+            content.textContent = 'Unable to load this observation. ';
+            const retry = content.ownerDocument.createElement('button');
+            retry.type = 'button';
+            retry.className = 'btn btn-default btn-sm';
+            retry.textContent = 'Retry';
+            retry.addEventListener('click', () => load(content));
+            content.appendChild(retry);
+        }
     }
-}, true);
+
+    function loadActive(scope) {
+        scope.querySelectorAll('.ip-port-tab-content > .tab-pane.active [data-observation-details]')
+            .forEach(load);
+    }
+
+    root.PlumObservationDetails = {load, loadActive};
+    if (typeof document === 'undefined') return;
+    document.addEventListener('DOMContentLoaded', () => {
+        loadActive(document);
+        if (root.jQuery) {
+            root.jQuery(document).on('shown.bs.tab', '.ip-port-tabs a[data-toggle="tab"]', function () {
+                loadActive(this.closest('.ip-port-card'));
+            });
+        }
+    });
+})(typeof window === 'undefined' ? globalThis : window);

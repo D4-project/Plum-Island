@@ -1,3 +1,17 @@
+.search-ip-address {
+    display: inline-flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    min-width: 0;
+}
+
+.search-ip-address .ip-address-link {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
 .search-ip-matching-ports {
     flex: 0 1 auto;
     min-width: 0;
