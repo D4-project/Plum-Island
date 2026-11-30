@@ -16,3 +16,15 @@
     flex-wrap: wrap;
     gap: 6px;
 }
+
+body #ip-latest-ptr .ip-ptr-classification {
+    color: #435265;
+    background: #e8edf2;
+    border: 1px solid #bcc8d4;
+}
+
+:root[data-plum-color-mode="dark"] body #ip-latest-ptr .ip-ptr-classification {
+    color: #d5dee8;
+    background: #39434e;
+    border-color: #637281;
+}

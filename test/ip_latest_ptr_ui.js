@@ -29,13 +29,14 @@ async function render(data) {
 (async () => {
     const result = await render({
         ptr: '<img src=x onerror=alert(1)>',
-        labels: ['ptrclassify:allocation="dynamic"', 'ptrclassify:access="mobile"']
+        labels: ['ptrclassify:allocation="dynamic"', 'ptrclassify:naming="generic-reverse"']
     });
     assert.equal(result.container.hidden, false);
     assert.equal(result.name.textContent, '<img src=x onerror=alert(1)>');
     assert.deepEqual(result.labels.children.map(item => item.textContent),
-        ['ptrclassify:allocation="dynamic"', 'ptrclassify:access="mobile"']);
-    assert(result.labels.children.every(item => item.className.includes('ip-detail-tag-product')));
+        ['Allocation: Dynamic', 'Naming: Generic-Reverse']);
+    assert.equal(result.labels.children[1].title, 'ptrclassify:naming="generic-reverse"');
+    assert(result.labels.children.every(item => item.className.includes('ip-ptr-classification')));
     const empty = await render({ptr: null, labels: []});
     assert.equal(empty.container.hidden, true);
     console.log('PTR header and labels are rendered as text');

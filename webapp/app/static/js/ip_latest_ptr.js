@@ -17,8 +17,13 @@
             for (const value of Array.isArray(data.labels) ? data.labels : []) {
                 if (typeof value !== 'string') continue;
                 const badge = document.createElement('span');
-                badge.className = 'ip-detail-tag ip-detail-tag-product';
-                badge.textContent = value;
+                badge.className = 'ip-detail-tag ip-ptr-classification';
+                const match = /^ptrclassify:([^=]+)="([^"]+)"$/.exec(value);
+                const label = match && match[2].replace(/(^|-)([a-z])/g,
+                    (_part, separator, letter) => separator + letter.toUpperCase());
+                const type = match && match[1].charAt(0).toUpperCase() + match[1].slice(1);
+                badge.textContent = match ? `${type}: ${label}` : value;
+                badge.title = value;
                 labels.appendChild(badge);
             }
             container.hidden = false;
