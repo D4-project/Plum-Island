@@ -5,6 +5,7 @@
     align-items: flex-start;
     gap: 4px;
     min-width: 0;
+    max-width: 12rem;
 }
 
 .search-ip-address .ip-address-link {
