@@ -72,10 +72,11 @@ def _configured_targets(ip, hostnames, exact_targets, networks):
     return configured
 
 
-def _matching_ports(document, criteria, rules, parser_config):
+def _matching_ports(document, criteria, rules, parser_config, direct_fields=None):
     # Requested-name filters can use the open ports explicitly recorded for
     # that name. Service filters still need evidence from each matched port.
-    direct_fields = DIRECT_PORT_FIELDS
+    if direct_fields is None:
+        direct_fields = DIRECT_PORT_FIELDS
     if not query_can_prove_port(criteria):
         direct_fields = direct_fields | REQUESTED_HOST_FIELDS
     body = document.get("body") or {}

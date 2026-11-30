@@ -107,6 +107,7 @@ from .utils.search_query import (
 from .utils.search_plan import CandidatePlanner, build_plan
 from .utils.search_existence import BATCH_SIZE, evaluate_observation_batch, plan_terms
 from .utils.filtered_scans import (
+    _matching_ports,
     first_scan_candidate,
     filtered_candidates,
     filter_progress,
@@ -129,6 +130,7 @@ from .utils.lookup_cache import cache_metadata, LookupBusy
 from .utils.ip2asn import parse_network_information, target_type
 from .utils.pdns_resolve import add_resolve_tokens, verify_resolve_token, resolve_a
 from .utils.tagrules import (
+    compile_tag_rule_records,
     compile_tag_rule_definition,
     normalize_tags,
     normalize_tag_rule_fields,
@@ -1575,6 +1577,24 @@ class KVSearchView(BaseView):
                 total = len(results["results"])
                 KVSearchView._set_job_state(job_id, total_uids=total, processed_uids=0)
                 index = client.index("plum")
+                indexer = KVrocksIndexer(
+                    db.app.config["KVROCKS_HOST"], db.app.config["KVROCKS_PORT"]
+                )
+                criteria, valid, _error = KVSearchView().parse_query(
+                    state["query"],
+                    allow_since_directive=True,
+                    allow_debug_directive=True,
+                )
+                if not valid:
+                    raise ValueError("Invalid search query")
+                plan = build_plan(criteria, scoped_membership=True, factor=False)
+                terms = tuple(dict.fromkeys(plan_terms(plan)))
+                direct_fields = DIRECT_PORT_FIELDS | {"port", "port_protocol"}
+                requires_port_evidence = any(
+                    term.fields[0][0].partition(".")[0] in direct_fields | {"tag"}
+                    for term in terms
+                )
+                rules = None
 
                 def load_document(uid):
                     document, warning, _ = KVSearchView.load_meili_document(index, uid)
@@ -1584,6 +1604,81 @@ class KVSearchView(BaseView):
                             "A matching scan document is missing; its stored PTR names are unavailable.",
                         )
                     return document
+
+                def matching_ports(ip, uids, load_source):
+                    nonlocal rules
+                    ports = set()
+                    address = ipaddress.ip_address(ip)
+                    for offset in range(0, len(uids), BATCH_SIZE):
+                        candidates = [
+                            (uid, address) for uid in uids[offset : offset + BATCH_SIZE]
+                        ]
+                        if requires_port_evidence:
+                            observations = list(
+                                evaluate_observation_batch(indexer, terms, candidates)
+                            )
+                            indexed = proven_indexed_ports(
+                                indexer.r, plan, observations, direct_fields
+                            )
+                            for values in indexed.values():
+                                ports.update(values)
+                        else:
+                            summaries = read_scan_ports(
+                                indexer.r, [uid for uid, _ in candidates]
+                            )
+                            indexed = {
+                                uid: (
+                                    {summary["open_tcp_port"]}
+                                    if summary.get("open_tcp_port")
+                                    else set()
+                                )
+                                for uid, summary in summaries.items()
+                            }
+                            for values in indexed.values():
+                                ports.update(values)
+                        for uid, _ in candidates:
+                            if uid in indexed:
+                                continue
+                            document = load_source(uid)
+                            if not document:
+                                continue
+                            if requires_port_evidence:
+                                if rules is None:
+                                    records = (
+                                        db.session.query(TagRules)
+                                        .filter(TagRules.active.is_(True))
+                                        .all()
+                                    )
+                                    rules = compile_tag_rule_records(records)
+                                ports.update(
+                                    _matching_ports(
+                                        document,
+                                        criteria,
+                                        rules,
+                                        app.config,
+                                        direct_fields,
+                                    )
+                                )
+                            else:
+                                for port in (document.get("body") or {}).get(
+                                    "ports"
+                                ) or []:
+                                    if not isinstance(port, dict):
+                                        continue
+                                    port_state = port.get("state") or {}
+                                    if not isinstance(port_state, dict):
+                                        continue
+                                    try:
+                                        number = int(port.get("portid"))
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if (
+                                        str(port.get("protocol") or "").lower() == "tcp"
+                                        and 1 <= number <= 65535
+                                        and port_state.get("state") == "open"
+                                    ):
+                                        ports.add(number)
+                    return ports
 
                 file_path = os.path.join(
                     KVSearchView._get_export_jobs_folder(), f"{job_id}.csv"
@@ -1601,6 +1696,7 @@ class KVSearchView(BaseView):
                             job_id, message
                         ),
                         document_loader=load_document,
+                        port_lookup=matching_ports,
                     )
                 os.replace(tmp_path, file_path)
                 tmp_path = None

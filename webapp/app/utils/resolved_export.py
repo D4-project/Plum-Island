@@ -9,7 +9,7 @@ from .pdns_resolve import normalize_hostname
 from .reports import collect_report_ptr_fqdns
 from .enrichment_cache import passive_dns as cached_passive_dns, passive_dns_enabled
 
-CSV_HEADER = ("ip", "last seen", "ptr", "pdns")
+CSV_HEADER = ("IP", "Port", "last seen", "ptr", "uniq(pdns + fqdn_requested)")
 
 
 def csv_cell(value):
@@ -85,7 +85,9 @@ def lookup_pdns(ip, username, password, time_range, config=None):
     return sorted(names)
 
 
-def write_resolved_csv(output, results, config, progress, warning, *, document_loader):
+def write_resolved_csv(
+    output, results, config, progress, warning, *, document_loader, port_lookup=None
+):
     """One row per matching IP, not per UID; failed lookups never drop an IP."""
     # Explicit I/O callbacks keep storage, progress and warnings independently testable.
     # pylint: disable=too-many-arguments
@@ -108,9 +110,22 @@ def write_resolved_csv(output, results, config, progress, warning, *, document_l
     failures = 0
     for done, ip in enumerate(ips, 1):
         names = []
-        ptrs = collect_report_ptr_fqdns(document_loader, {ip: results["results"][ip]})[
-            ip
-        ]
+        uids = results["results"][ip]
+        documents = {}
+
+        def load_document(uid):
+            if uid not in documents:
+                documents[uid] = document_loader(uid)
+            return documents[uid]
+
+        requested = {
+            value.strip().lower().rstrip(".")
+            for uid in uids
+            for value in results.get("requested_hostnames", {}).get(uid, [])
+            if isinstance(value, str) and value.strip().rstrip(".")
+        }
+        ports = port_lookup(ip, uids, load_document) if port_lookup else []
+        ptrs = collect_report_ptr_fqdns(load_document, {ip: uids})[ip]
         if enabled and username and password:
             try:
                 names = lookup_pdns(
@@ -123,11 +138,12 @@ def write_resolved_csv(output, results, config, progress, warning, *, document_l
                 csv_cell(value)
                 for value in (
                     ip,
+                    ", ".join(str(port) for port in sorted(set(ports))),
                     last_seen_text(
                         results.get("timestamps", {}).get(ip, {}).get("max_seen")
                     ),
                     ",".join(ptrs),
-                    ",".join(names),
+                    ",".join(sorted(requested | set(names))),
                 )
             ]
         )

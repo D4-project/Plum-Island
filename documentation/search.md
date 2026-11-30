@@ -392,13 +392,16 @@ The network icon beside **Download IP List** and **Download JSON** starts
 **Download resolved (CSV)**. The existing progress modal tracks the asynchronous
 export and downloads `resolved_ips.csv` when complete.
 
-The UTF-8 CSV has four columns, one row per distinct matching IP:
+The UTF-8 CSV has five columns, one row per distinct matching IP:
 
 ```csv
-ip,last seen,ptr,pdns
-192.0.2.10,2026-09-14 14:43:07,ptr.example.org,"one.example.org,two.example.org"
+IP,Port,last seen,ptr,uniq(pdns + fqdn_requested)
+192.0.2.10,"80, 443",2026-09-14 14:43:07,ptr.example.org,"one.example.org,two.example.org"
 ```
 
+- `Port` contains the distinct matching open TCP ports, sorted numerically and
+  separated by commas. IP-only searches include open TCP ports in the matching
+  observations. A missing source can leave this field incomplete.
 - `last seen` is the latest indexed scan observation among the query's matching
   documents, formatted as `YYYY-MM-DD HH:mm:ss` in UTC. Missing dates stay empty.
 - `ptr` contains stored `body.hostnames` entries with `type: PTR` from the
@@ -406,8 +409,9 @@ ip,last seen,ptr,pdns
   Names are normalized, deduplicated and sorted in one comma-separated cell;
   requested/generic hostnames and scans outside the search are excluded.
   IPv4 and IPv6 are supported. No stored PTR means an empty cell.
-- `pdns` contains deduplicated, sorted hostnames from CIRCL A/AAAA records tied to
-  that IP. Plum filters the returned records using the same resolved search dates
+- `uniq(pdns + fqdn_requested)` combines deduplicated, sorted hostnames from
+  CIRCL A/AAAA records and requested hostnames from matching observations.
+  Plum filters the returned records using the same resolved search dates
   (including `since`): `time_first <= to_ts` and `time_last >= from_ts`, inclusive.
   Records with missing, invalid or reversed observation dates are excluded.
   The [CIRCL API](https://www.circl.lu/services/passive-dns/) documents no temporal

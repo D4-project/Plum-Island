@@ -20,6 +20,7 @@ from app import app, appbuilder
 from app import views
 from app.utils import resolved_export as resolved
 from app.utils import enrichment_cache as source
+from test.test_kvrocks_search import make_indexer
 from tools.initial_setup import load_role_definition, normalize_permission_label
 
 # pylint: disable=protected-access,missing-function-docstring
@@ -41,6 +42,69 @@ def results_fixture():
 
 class ResolvedCsvTest(unittest.TestCase):
     """No DNS, HTTP or index writes; use fixed records for both IP families."""
+
+    def test_multiple_matching_ports_and_unique_requested_pdns(self):
+        results = results_fixture()
+        results["requested_hostnames"] = {
+            "old": ["Shared.Example.org.", "Old.Example.org"],
+            "new": ["shared.example.org", "new.example.org."],
+            "outside-search": ["excluded.example.org"],
+        }
+        output = io.StringIO(newline="")
+        ports = Mock(
+            side_effect=lambda ip, _uids, _load: [443, 80, 443] if ip == IP else []
+        )
+        with patch.object(
+            resolved,
+            "lookup_pdns",
+            return_value=["shared.example.org", "pdns.example.org"],
+        ):
+            resolved.write_resolved_csv(
+                output,
+                results,
+                {"PASSIVE_USER": "user", "PASSIVE_PWD": "pass"},
+                Mock(),
+                Mock(),
+                document_loader=Mock(return_value=None),
+                port_lookup=ports,
+            )
+        rows = list(csv.reader(io.StringIO(output.getvalue())))
+        self.assertEqual(
+            rows[2],
+            [
+                IP,
+                "80, 443",
+                "2026-09-14 14:43:07",
+                "",
+                "new.example.org,old.example.org,pdns.example.org,shared.example.org",
+            ],
+        )
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(ports.call_count, 3)
+
+    def test_historical_document_port_filter_is_scoped_per_port(self):
+        document = {
+            "id": "legacy",
+            "ip": "8.8.8.8",
+            "body": {
+                "endtime": 15,
+                "hostnames": [],
+                "ports": [
+                    {"protocol": "tcp", "portid": "80", "state": {"state": "open"}},
+                    {"protocol": "tcp", "portid": "443", "state": {"state": "open"}},
+                ],
+            },
+        }
+        with app.app_context():
+            criteria, valid, _error = views.KVSearchView().parse_query("port:80")
+            self.assertTrue(valid)
+            self.assertEqual(
+                views._matching_ports(
+                    document, criteria, [], app.config,
+                    views.DIRECT_PORT_FIELDS | {"port", "port_protocol"},
+                ),
+                {80},
+            )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required for UI test")
     def test_export_button_and_shared_modal_configuration(self):
@@ -73,18 +137,19 @@ class ResolvedCsvTest(unittest.TestCase):
         for call in pdns.call_args_list:
             self.assertEqual(call.args[3], TIME_RANGE)
         rows = list(csv.reader(io.StringIO(output.getvalue())))
-        self.assertEqual(rows[0], ["ip", "last seen", "ptr", "pdns"])
+        self.assertEqual(rows[0], ["IP", "Port", "last seen", "ptr", "uniq(pdns + fqdn_requested)"])
         self.assertEqual([row[0] for row in rows[1:]], ["192.0.2.2", IP, V6])
         self.assertEqual(
             rows[2],
             [
                 IP,
+                "",
                 "2026-09-14 14:43:07",
                 "ptr.example.org",
                 "one.example.org,two.example.org",
             ],
         )
-        self.assertEqual(rows[3][1], "")
+        self.assertEqual(rows[3][2], "")
         self.assertEqual(progress, [1, 2, 3])
         self.assertEqual(warnings, [])
         self.assertIn('"one.example.org,two.example.org"', output.getvalue())
@@ -150,9 +215,9 @@ class ResolvedCsvTest(unittest.TestCase):
             {"old", "new", "v6", "other"},
         )
         rows = list(csv.reader(io.StringIO(output.getvalue())))
-        self.assertEqual(rows[1][2], "")
-        self.assertEqual(rows[2][2], "new.example.org,old.example.org")
-        self.assertEqual(rows[3][2], "v6.example.org")
+        self.assertEqual(rows[1][3], "")
+        self.assertEqual(rows[2][3], "new.example.org,old.example.org")
+        self.assertEqual(rows[3][3], "v6.example.org")
 
     def test_pdns_orientation_families_and_unrelated_records(self):
         for ip, kind in ((IP, "A"), (V6, "AAAA")):
@@ -274,7 +339,7 @@ class ResolvedCsvTest(unittest.TestCase):
             pdns.assert_not_called()
             rows = list(csv.reader(io.StringIO(output.getvalue())))
             self.assertEqual(len(rows), 4)
-            self.assertTrue(all(row[2:] == ["", ""] for row in rows[1:]))
+            self.assertTrue(all(row[3:] == ["", ""] for row in rows[1:]))
             self.assertEqual(len(warnings), 1)
 
 
@@ -387,6 +452,51 @@ class ResolvedExportRoutesTest(unittest.TestCase):
             self.assertEqual(list(Path(folder).iterdir()), [])
             self.slots.release.assert_called_once()
 
+    def test_worker_exports_matching_indexed_ports_for_one_ip(self):
+        indexer = make_indexer({"port:80": {"old"}, "port:443": {"new"}})
+        indexer.r.strings["scan_port:old"] = json.dumps(
+            {"open_tcp_port": 80, "tags": []}
+        )
+        indexer.r.strings["scan_port:new"] = json.dumps(
+            {"open_tcp_port": 443, "tags": []}
+        )
+        results = results_fixture()
+        results["results"] = {IP: ["old", "new"]}
+        results["requested_hostnames"] = {"old": ["Example.org."]}
+        with tempfile.TemporaryDirectory(
+            prefix="resolved-ports-"
+        ) as folder, patch.object(
+            appbuilder.sm, "has_access", return_value=True
+        ), patch.object(
+            views.threading, "Thread"
+        ):
+            job_id = self.start(
+                {"q": "port:80 OR port:443", "from_ts": 100, "to_ts": 300}
+            ).json["job_id"]
+            with patch.object(
+                views.KVSearchView, "execute_search", return_value=results
+            ), patch.object(
+                views.KVSearchView, "_get_export_jobs_folder", return_value=folder
+            ), patch.object(
+                views, "KVrocksIndexer", return_value=indexer
+            ), patch.object(
+                views.client, "index"
+            ), patch.object(
+                views.KVSearchView,
+                "load_meili_document",
+                return_value=({"body": {}}, None, None),
+            ), patch.dict(
+                app.config, PDNS_ENABLED=False
+            ):
+                views.KVSearchView._run_resolved_export_job(job_id)
+            self.assertEqual(self.states[job_id]["status"], "done")
+            with open(
+                self.states[job_id]["file_path"], encoding="utf-8", newline=""
+            ) as stream:
+                rows = list(csv.reader(stream))
+            self.assertEqual(rows[1], [IP, "80, 443", "2026-09-14 14:43:07", "", "example.org"])
+            self.assertEqual(len(rows), 2)
+
     def test_worker_download_ownership_types_and_failed_search(self):
         with tempfile.TemporaryDirectory(
             prefix="resolved-test-"
@@ -400,6 +510,8 @@ class ResolvedExportRoutesTest(unittest.TestCase):
                 views.KVSearchView, "execute_search", return_value=results_fixture()
             ) as search, patch.object(
                 views.KVSearchView, "_get_export_jobs_folder", return_value=folder
+            ), patch.object(
+                views, "KVrocksIndexer", return_value=make_indexer()
             ), patch.object(
                 views.client, "index"
             ) as index, patch.object(
@@ -445,8 +557,8 @@ class ResolvedExportRoutesTest(unittest.TestCase):
                 len(list(csv.reader(io.StringIO(response.data.decode())))), 4
             )
             rows = list(csv.reader(io.StringIO(response.data.decode())))
-            self.assertEqual(rows[1][2], "")
-            self.assertEqual(rows[2][2], "ptr.example.org")
+            self.assertEqual(rows[1][3], "")
+            self.assertEqual(rows[2][3], "ptr.example.org")
             self.assertIn("resolved_ips.csv", response.headers["Content-Disposition"])
             response.close()
             for suffix in ("status", "download"):
