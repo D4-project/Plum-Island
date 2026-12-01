@@ -59,7 +59,7 @@ from .utils.index_activity import prioritized_read as pinned_read, prioritized_i
 from .utils.index_reconciliation import ingest_indexer_sources
 from .utils.index_supervisor import IndexSupervisor
 from .utils.export_telemetry import measured, measured_export, stage, progress, record_ingest_batch
-from .utils.result_parser import parse_json, prepare_kvrocks_document
+from .utils.result_parser import is_external_ip, parse_json, prepare_kvrocks_document
 from .utils.reports import (
     build_report_markdown,
     compute_new_open_ports,
@@ -293,6 +293,7 @@ def _split_scan_result_by_port(scan_result):
         return []
 
     port_documents = []
+    host_metadata = dict(scan_result, ports=[])
     for port in ports:
         if not isinstance(port, dict):
             continue
@@ -302,7 +303,7 @@ def _split_scan_result_by_port(scan_result):
             continue
 
         port_hash = hashed_port["hsh256"]
-        body = copy.deepcopy(scan_result)
+        body = copy.deepcopy(host_metadata)
         body["ports"] = [_strip_port_hash(hashed_port)]
         body["hsh256"] = port_hash
         port_documents.append(
@@ -2625,9 +2626,17 @@ def _export_job_state(job_data):
     }
 
 
+def _export_index_fields(source, parser_config, tag_rules=None):
+    """Extract fields first so certificate and body rules see the final document."""
+    parsed = parse_json(source, parser_config, tag_rules=())
+    return prepare_kvrocks_document(source, parsed, tag_rules=tag_rules)
+
+
 @measured("read_parse")
-def _load_job_export_documents(export_context, job_uid, counters=None):
-    """Load one immutable job result and build matching Meili/Kvrocks docs."""
+def _load_job_export_documents(
+    export_context, job_uid, *, validate_fields, counters=None
+):
+    """Read eligible raw sources in archive order, validating before submission."""
     filepath = os.path.join(
         export_context.input_dir,
         job_uid[0],
@@ -2646,28 +2655,19 @@ def _load_job_export_documents(export_context, job_uid, counters=None):
         counters["scanner_json_files_read"] += 1
         counters["scan_results_read"] += len(scan_results)
 
-    meili_documents = []
-    kvrocks_documents = []
+    sources = []
     for item in scan_results:
         for object_to_save in _split_scan_result_by_port(item):
             if counters is not None:
                 counters["port_documents_split"] += 1
-            parsed_doc = parse_json(
-                object_to_save,
-                export_context.parser_config,
-                tag_rules=export_context.active_tag_rules,
-            )
-            if parsed_doc is None:
+            if not is_external_ip(object_to_save["ip"]):
                 continue
-            meili_documents.append(object_to_save)
-            kvrocks_documents.append(
-                prepare_kvrocks_document(
-                    object_to_save,
-                    parsed_doc,
-                    tag_rules=export_context.active_tag_rules,
-                )
-            )
-    return meili_documents, kvrocks_documents
+            if validate_fields:
+                # Reject malformed input before Meilisearch accepts the job.
+                # The writer applies its current rule snapshot after confirmation.
+                _export_index_fields(object_to_save, export_context.parser_config)
+            sources.append(object_to_save)
+    return sources
 
 
 def _reset_meili_export_state(job_state):
@@ -2705,28 +2705,39 @@ def _finalize_ready_export_jobs(job_states, export_context):
         if total is None or job_state["submitted"] < total:
             continue
 
-        meili_documents, kvrocks_documents = _load_job_export_documents(
+        sources = _load_job_export_documents(
             export_context,
             job_state["uid"],
+            validate_fields=False,
         )
-        if len(meili_documents) != total:
+        if len(sources) != total:
             raise MeiliExportTaskError(
                 f"Job {job_state['uid']} document count changed after Meilisearch "
-                f"submission: expected {total}, found {len(meili_documents)}"
+                f"submission: expected {total}, found {len(sources)}"
             )
-        for offset in range(0, len(kvrocks_documents), MEILI_EXPORT_BATCH_SIZE):
-            with stage("kvrocks_ingest", job_id=job_state["id"], document_offset=offset):
+        for offset in range(0, total, MEILI_EXPORT_BATCH_SIZE):
+            batch = sources[offset : offset + MEILI_EXPORT_BATCH_SIZE]
+            with stage(
+                "kvrocks_ingest", job_id=job_state["id"], document_offset=offset
+            ):
                 managed = ingest_indexer_sources(
                     export_context.kvrocks_idx,
-                    meili_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE],
+                    batch,
                     live_snapshot=export_context.live_rule_snapshot,
                     on_batch=record_ingest_batch,
                 )
                 if not managed:
                     export_context.kvrocks_idx.add_documents_batch(
-                        kvrocks_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE]
+                        [
+                            _export_index_fields(
+                                source,
+                                export_context.parser_config,
+                                export_context.active_tag_rules,
+                            )
+                            for source in batch
+                        ]
                     )
-        documents_exported += len(kvrocks_documents)
+        documents_exported += total
         jobs_exported += 1
         progress(jobs_completed=jobs_exported, documents_completed=documents_exported)
         job_state["exported"] = True
@@ -2925,9 +2936,10 @@ def _prepare_meili_export_batch(export_context, job_states):
     }
     ready_states = []
     for job_state in job_states:
-        meili_documents, _kvrocks_documents = _load_job_export_documents(
+        meili_documents = _load_job_export_documents(
             export_context,
             job_state["uid"],
+            validate_fields=True,
             counters=batch_state,
         )
         document_total = len(meili_documents)

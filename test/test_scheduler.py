@@ -1650,16 +1650,22 @@ class StalledJobWatchdogTest(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result_dir = Path(directory) / "a"
             result_dir.mkdir()
-            (result_dir / "a-job.json").write_text(
-                json.dumps([{"addr": "192.0.2.1"}, {"addr": "192.0.2.2"}]),
-                encoding="utf-8",
-            )
+            reports = [
+                {
+                    "addr": "1.1.1.1",
+                    "ports": [{"portid": "80"}, {"portid": "443"}],
+                },
+                {"addr": "192.0.2.1", "ports": [{"portid": "80"}]},
+            ]
+            archive = result_dir / "a-job.json"
+            original = json.dumps(reports)
+            archive.write_text(original, encoding="utf-8")
             context = self.scheduler.ExportContext(
                 meili_idx=mock.Mock(),
                 kvrocks_idx=mock.Mock(),
                 input_dir=directory,
                 parser_config={},
-                active_tag_rules=[],
+                active_tag_rules=[{"tags": ["test:rule"]}],
             )
             counters = {
                 "scanner_json_files_read": 0,
@@ -1668,29 +1674,59 @@ class StalledJobWatchdogTest(TestCase):
             }
             with mock.patch.object(
                 self.scheduler,
-                "_split_scan_result_by_port",
-                side_effect=[
-                    [{"id": "one"}, {"id": "two"}],
-                    [{"id": "three"}],
-                ],
-            ), mock.patch.object(
-                self.scheduler,
-                "parse_json",
-                side_effect=[{"parsed": 1}, None, {"parsed": 3}],
-            ), mock.patch.object(
-                self.scheduler,
-                "prepare_kvrocks_document",
-                return_value={"indexed": True},
-            ):
-                meili_docs, kvrocks_docs = self.scheduler._load_job_export_documents(
-                    context, "a-job", counters=counters
+                "_export_index_fields",
+                wraps=self.scheduler._export_index_fields,
+            ) as extract:
+                sources = self.scheduler._load_job_export_documents(
+                    context, "a-job", validate_fields=True, counters=counters
                 )
+                self.assertEqual(
+                    extract.call_args_list, [mock.call(s, {}) for s in sources]
+                )
+                extract.reset_mock()
+                replay = self.scheduler._load_job_export_documents(
+                    context, "a-job", validate_fields=False
+                )
+                extract.assert_not_called()
+            self.assertEqual(replay, sources)
+            self.assertEqual(
+                sources, self.scheduler._split_scan_result_by_port(reports[0])
+            )
+            self.assertEqual(archive.read_text(encoding="utf-8"), original)
 
         self.assertEqual(counters["scanner_json_files_read"], 1)
         self.assertEqual(counters["scan_results_read"], 2)
         self.assertEqual(counters["port_documents_split"], 3)
-        self.assertEqual(len(meili_docs), 2)
-        self.assertEqual(len(kvrocks_docs), 2)
+        self.assertEqual(len(sources), 2)
+
+    def test_reject_malformed_certificate_before_meili_submission(self):
+        """Structural validation still runs before a task is queued."""
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory, "a", "a-job.json")
+            archive.parent.mkdir()
+            archive.write_text(
+                json.dumps(
+                    {
+                        "addr": "1.1.1.1",
+                        "ports": [
+                            {
+                                "portid": "443",
+                                "scripts": [{"id": "ssl-cert", "issuer": "malformed"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            context = self.scheduler.ExportContext(
+                mock.Mock(), mock.Mock(), directory, {}, []
+            )
+            with self.assertRaises((AttributeError, TypeError)):
+                self.scheduler._prepare_meili_export_batch(
+                    context, [{"id": 1, "uid": "a-job", "total": None, "submitted": 0}]
+                )
+            context.meili_idx.add_documents.assert_not_called()
+            self.assertTrue(archive.exists())
 
     def test_export_summary_includes_pending_scanner_json_files(self):
         """Report the durable backlog separately from files read this tick."""
@@ -1798,15 +1834,22 @@ class StalledJobWatchdogTest(TestCase):
             "submitted": 1,
             "total": 1,
         }
+        source = self.scheduler._split_scan_result_by_port(
+            {"addr": "1.1.1.1", "ports": [{"portid": "443", "protocol": "tcp"}]}
+        )[0]
+        context = self._export_context(meili_index, kvrocks_index)
+        context.active_tag_rules.extend(
+            self.scheduler.compile_tag_rule_records(
+                [SimpleNamespace(query="port:443", tags="product:legacy")]
+            )
+        )
         with mock.patch.object(
             self.scheduler,
             "_load_job_export_documents",
-            side_effect=lambda *_args: (
-                calls.append("load") or ([{"id": "one"}], [{"uid": "one"}])
-            ),
+            side_effect=lambda *args, **kwargs: calls.append("load") or [source],
         ):
             result = self.scheduler._process_persisted_meili_task(
-                self._export_context(meili_index, kvrocks_index),
+                context,
                 42,
                 [job_state],
             )
@@ -1814,10 +1857,44 @@ class StalledJobWatchdogTest(TestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["documents_exported"], 1)
         self.assertEqual(calls, ["meili", "load", "kvrocks"])
+        [indexed] = kvrocks_index.add_documents_batch.call_args.args[0]
+        self.assertEqual(indexed["uid"], source["id"])
+        self.assertEqual(indexed["port_protocol"], ["tcp/443"])
+        self.assertIn("product:legacy", indexed["tag"])
         self.assertTrue(job_state["exported"])
         self.assertIsNone(job_state["task_uid"])
         self.assertEqual(job_state["submitted"], 0)
         meili_index.get_task.assert_called_once_with(42)
+
+    def test_managed_finalization_only_passes_raw_sources_and_live_rules(self):
+        """A managed write evaluates live rules without building legacy fields."""
+        context = self.scheduler.ExportContext(
+            mock.Mock(), mock.Mock(), "/tmp", {}, [], {"revision": "new"}
+        )
+        sources = [{"id": "one"}, {"id": "two"}]
+        state = {"id": 1, "uid": "archive", "submitted": 2, "total": 2}
+        with (
+            mock.patch.object(
+                self.scheduler, "_load_job_export_documents", return_value=sources
+            ) as load,
+            mock.patch.object(
+                self.scheduler, "ingest_indexer_sources", return_value=True
+            ) as ingest,
+            mock.patch.object(self.scheduler, "_export_index_fields") as extract,
+        ):
+            self.assertEqual(
+                self.scheduler._finalize_ready_export_jobs([state], context), (2, 1)
+            )
+        load.assert_called_once_with(context, "archive", validate_fields=False)
+        ingest.assert_called_once_with(
+            context.kvrocks_idx,
+            sources,
+            live_snapshot=context.live_rule_snapshot,
+            on_batch=self.scheduler.record_ingest_batch,
+        )
+        extract.assert_not_called()
+        context.kvrocks_idx.add_documents_batch.assert_not_called()
+        self.assertTrue(state["exported"])
 
     def test_partial_job_waits_for_all_meili_batches_before_kvrocks(self):
         """One successful chunk cannot expose incomplete job in Kvrocks."""

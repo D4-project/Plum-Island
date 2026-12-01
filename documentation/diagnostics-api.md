@@ -24,6 +24,10 @@ The response includes:
   Kvrocks ingestion (including rule evaluation and lock waits), SQL reads/writes,
   and Meilisearch submission/status checks. Counts describe work performed in
   this tick, not SQL commits. `sql_persist` includes the commit.
+- On submission, `read_parse` covers the archive read, port split, IP filter
+  and structural validation. After Meilisearch confirms the job, `read_parse`
+  covers the archive read, split and filter. The `kvrocks_ingest` timer then
+  includes evaluation of the current detection rules and the index write.
 - During managed Kvrocks ingestion, `kvrocks_write_mode` is `bulk` or
   `interactive`. `kvrocks_last_batch_size` is the number of documents in the
   last completed write. `kvrocks_bulk_documents` and
