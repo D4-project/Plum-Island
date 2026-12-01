@@ -3083,3 +3083,7 @@ appbuilder.add_api(InfoIpApi)
 from .discovery_api import DiscoveryApi  # pylint: disable=wrong-import-position
 
 appbuilder.add_api(DiscoveryApi)
+
+from .diagnostics_api import DiagnosticsApi  # pylint: disable=wrong-import-position
+
+appbuilder.add_api(DiagnosticsApi)

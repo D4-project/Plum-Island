@@ -1,0 +1,49 @@
+# Administrative diagnostics API
+
+`GET /api/v1/diagnostics/snapshot?task_uid=53410` provides a read-only
+snapshot for investigating ingestion stalls after moving Meilisearch.
+The optional `task_uid` selects one additional Meilisearch task.
+
+Authenticate using the existing `POST /api/v1/security/login` endpoint
+(JSON username, password and provider), then send its access token as
+`Authorization: Bearer TOKEN`. An active member of the configured FAB
+administrator role is required. Browser cookies and scanner credentials are
+not accepted. An accidental method-permission grant does not bypass the
+administrator check. Use HTTPS or the secured localhost SSH tunnel.
+
+The response includes:
+
+- Meilisearch host/port actually configured in the web process, health,
+  version, document count, indexing state, ten recent `plum` tasks and the
+  selected task's status, dates, duration, counters and error code/type.
+- Latest persisted ingestion sample, its timestamp and unknown-count reports;
+  at most ten pending job references and their Meilisearch task IDs.
+- Reconciliation progress and pacing, including heartbeat and missing sources.
+- Scheduler start/finish events, overlap skips and misfires extracted from the
+  latest log's last 256 KiB. SQLite lock mentions are counted in that excerpt;
+  repeated traceback mentions are not distinct failures.
+
+Each probe includes `ok` and `elapsed_ms`. Failed probes expose only the
+exception class and, when available, a backend error code; other probes continue. HTTP 200 can therefore contain a
+partially unavailable snapshot. Inspect every `ok` field.
+
+No credentials, raw documents, raw log lines, backend error messages or
+complete configuration are returned. Error codes can be correlated with the
+admin-only Plum Logs page when more context is needed.
+
+Collection is on demand, limited to one concurrent request per web process
+(503 when busy), with 3-second Meili and 2-second Kvrocks socket timeouts.
+These are per-operation timeouts, not a whole-request deadline. SQL uses the
+application's database timeout. No inbox traversal, full document enumeration,
+queue COUNT or index rebuild is performed. Queue samples may be stale; inspect
+their timestamp. Log activity reflects only the configured local log directory,
+not an authoritative live view of another scheduler process.
+
+Poll sparingly (for example once per minute). Compare two snapshots to measure
+progress; a single `processing` status or quiet CPU does not establish a stall.
+If the selected task is `succeeded` but export is still pending, investigate
+Plum/Kvrocks/SQL completion. `task_not_found` after a migration may mean task
+history was not retained, rather than a lost document.
+
+After deploying, restart Plum so FAB registers the API and its permission.
+No SQL migration is required.

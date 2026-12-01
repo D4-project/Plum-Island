@@ -137,3 +137,8 @@ once after 401; it does not retry forbidden requests or follow redirects.
 Rollback: remove the Codex entry (`codex mcp remove plum-virion`) or stop its
 stdio process. Disable dedicated Discovery grants before rolling back the
 controller. No stored scan data or schema needs reverting.
+
+# Operational diagnostics
+
+For administrator-only Meilisearch, ingestion and scheduler troubleshooting,
+see the [diagnostics API](diagnostics-api.md).
