@@ -9,6 +9,7 @@ import redis
 
 from app.utils.index_activity import (
     ActivityMonitor,
+    GUI_SEARCH_RECENT,
     foreground_activity,
     request_signature,
 )
@@ -208,6 +209,22 @@ class ActivityMonitorTest(unittest.TestCase):
         raw = Mock()
         raw.pipeline.return_value.execute.side_effect = redis.ConnectionError()
         self.assertIsNone(ActivityMonitor(raw).begin())
+
+    def test_gui_completion_renews_cooldown_after_initial_timeout(self):
+        from app import app
+
+        raw = Mock()
+        pipe = raw.pipeline.return_value
+        pipe.execute.side_effect = [redis.TimeoutError(), []]
+        with app.test_request_context("/kvsearchview/query"), patch(
+            "app.utils.index_activity.threading.Thread"
+        ):
+            lease = ActivityMonitor(raw).begin(signature="sample")
+            self.assertTrue(lease.gui_search)
+            self.assertIsNone(lease.signature)
+            pipe.reset_mock()
+            lease.finish()
+        pipe.set.assert_any_call(GUI_SEARCH_RECENT, "1", ex=60)
 
     def test_signature_is_specific_anonymous_and_skips_continuations(self):
         """Different queries/windows cannot silently share timing baselines."""

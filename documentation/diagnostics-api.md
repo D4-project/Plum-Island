@@ -24,6 +24,16 @@ The response includes:
   Kvrocks ingestion (including rule evaluation and lock waits), SQL reads/writes,
   and Meilisearch submission/status checks. Counts describe work performed in
   this tick, not SQL commits. `sql_persist` includes the commit.
+- During managed Kvrocks ingestion, `kvrocks_write_mode` is `bulk` or
+  `interactive`. `kvrocks_last_batch_size` is the number of documents in the
+  last completed write. `kvrocks_bulk_documents` and
+  `kvrocks_interactive_documents` count confirmed writes in the current export
+  tick, including upserts. An absent counter means no writes in that mode.
+  Bulk writes group up to 32 documents or 256 KiB of serialized input. A
+  larger document is written individually. A search from the scan search GUI, including
+  pagination, switches the next write to one document. Bulk writes resume
+  60 seconds after the last GUI search completes. API, report and filtered-scan
+  searches leave this timer alone.
 - Scheduler start/finish events, overlap skips and misfires extracted from the
   latest log's last 256 KiB. SQLite lock mentions are counted in that excerpt;
   repeated traceback mentions are not distinct failures.
@@ -54,10 +64,11 @@ After deploying, restart Plum so FAB registers the API and its permission.
 No SQL migration is required.
 
 Export timing is written atomically to `.export-progress.json` in `LOG_DIR`,
-independently of SQL and Kvrocks. It changes at stage boundaries, not per
-document. A long stage therefore has an old `updated_at`; `stage_age_seconds`
+independently of SQL and Kvrocks. It changes at stage boundaries, when the
+Kvrocks write mode changes and about every five seconds during continuous
+Kvrocks writes. A long stage can have an old `updated_at`; `stage_age_seconds`
 continues growing when read. A crashed worker may leave `active=true`: inspect
 PID, timestamps and logs before concluding that it is still running. Multiple
 hosts need a shared log directory to observe this local scheduler snapshot.
 Telemetry write errors do not stop ingestion. Each completed/failed tick also
-emits one INFO `Export timing` summary without raw reports or credentials.
+emits one INFO `Export timing` summary with document counts for both write modes.

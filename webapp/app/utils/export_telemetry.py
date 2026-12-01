@@ -105,6 +105,23 @@ def progress(**counts):
         )
 
 
+def record_ingest_batch(count, interactive):
+    """Expose confirmed writes through the existing scheduler snapshot."""
+    state = CURRENT.get()
+    if state is None:
+        return
+    mode = "interactive" if interactive else "bulk"
+    changed = state.get("kvrocks_write_mode") != mode
+    state["kvrocks_write_mode"] = mode
+    state["kvrocks_last_batch_size"] = count
+    counter = f"kvrocks_{mode}_documents"
+    state[counter] = state.get(counter, 0) + count
+    now = time.time()
+    if changed or now - state["updated_at"] >= 5:
+        state["updated_at"] = now
+        publish(state)
+
+
 def measured_export(function):
     @wraps(function)
     def wrapped(*args, **kwargs):
@@ -145,6 +162,10 @@ def measured_export(function):
                         "timings": state["timings"],
                         "jobs_completed": state["jobs_completed"],
                         "documents_completed": state["documents_completed"],
+                        "kvrocks_bulk_documents": state.get("kvrocks_bulk_documents", 0),
+                        "kvrocks_interactive_documents": state.get(
+                            "kvrocks_interactive_documents", 0
+                        ),
                     },
                     sort_keys=True,
                 ),

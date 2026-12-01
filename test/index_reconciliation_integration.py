@@ -25,6 +25,7 @@ from requests import Response
 from app.utils.index_generations import (
     ACTIVE,
     CONTROL,
+    GUI_SEARCH_RECENT,
     GenerationClient,
     generation_prefix,
     read_json,
@@ -48,6 +49,7 @@ from app.utils.index_activity import (
     pacing_status,
 )
 from app.utils.index_pacing import PacedReconciliationWorker
+from app.utils.kvrocks import KVrocksIndexer
 from app.utils.index_source_recovery import (
     MISSING_SOURCES,
     SOURCE_CONFLICT,
@@ -159,6 +161,69 @@ class GenerationCopyIntegrationTest(ReconciliationCase):
         self.assertEqual(current.smembers("all_uids"), {"one", "empty"})
         self.assertEqual(current.smembers("ports:empty"), {"22"})
         self.assertFalse(current.exists("banners:empty"))
+
+    def test_idle_writer_yields_to_gui_pagination_and_resumes(self):
+        from app import app
+
+        self.publish(self.first)
+        monitor = ActivityMonitor(self.raw)
+        sizes = []
+
+        def after_write(count, interactive):
+            sizes.append((count, interactive))
+            if len(sizes) == 1:
+                # Another process serves a page while the export is running.
+                with app.test_request_context("/kvsearchview/query?search_id=page2"):
+                    lease = monitor.begin()
+                    self.assertTrue(lease.gui_search)
+                    self.raw.expire(GUI_SEARCH_RECENT, 1)
+                    lease.finish()
+                self.assertIn(self.raw.ttl(GUI_SEARCH_RECENT), (59, 60))
+            elif len(sizes) == 3:
+                self.raw.delete(GUI_SEARCH_RECENT)
+                # Internal reports use the same search monitor without a GUI request.
+                monitor.begin().finish()
+                self.assertFalse(self.raw.exists(GUI_SEARCH_RECENT))
+
+        incoming = [source(str(i)) for i in range(66)]
+        ingest_sources(self.raw, incoming, self.first, on_batch=after_write)
+        self.assertEqual(
+            sizes, [(32, False), (1, True), (1, True), (30, False), (2, False)]
+        )
+        self.assertEqual(GenerationClient(self.raw).scard("all_uids"), 67)
+
+    def test_repeated_uid_keeps_older_arrival_when_journal_is_replayed(self):
+        self.publish(self.first)
+        changed = snapshot([("a", "port:443", ["type:server"])])
+        queue_snapshot(self.raw, changed)
+        worker = self.worker()
+        worker.start()
+        self.scan(worker)
+        incoming = [
+            source("twice"),
+            source("other"),
+            source("twice", endtime="2025-01-01T00:00:00"),
+        ]
+        write = KVrocksIndexer.add_documents_batch
+
+        def lose_reply(indexer, docs):
+            self.assertEqual(len(docs), 2)
+            write(indexer, docs)
+            raise redis.TimeoutError("reply lost after grouped write")
+
+        with patch.object(KVrocksIndexer, "add_documents_batch", lose_reply):
+            with self.assertRaises(redis.TimeoutError):
+                ingest_sources(self.raw, incoming, changed, live_snapshot=changed)
+        ingest_sources(self.raw, incoming, changed, live_snapshot=changed)
+        current = GenerationClient(self.raw)
+        interval = current.hmget("doc:twice", ["first_seen", "last_seen"])
+        self.assertLess(int(interval[0]), int(interval[1]))
+        while not worker.replay_batch():
+            pass
+        published = GenerationClient(self.raw)
+        self.assertEqual(published.hmget("doc:twice", ["first_seen", "last_seen"]), interval)
+        self.assertEqual(published.smembers("tags:twice"), {"type:server"})
+        self.assertEqual(published.smembers("rule_matches:a"), {"one", "twice", "other"})
 
     def test_parser_update_reimports_empty_fields_into_incremental_generation(self):
         """A parent tombstone is normal, including during full document reparsing."""
@@ -795,7 +860,7 @@ class RetagIntegrationTest(ReconciliationCase):
                 return
             queue_snapshot(self.raw, skipped)
             with patch(
-                "app.utils.index_reconciliation.save_document",
+                "app.utils.index_reconciliation.KVrocksIndexer.add_documents_batch",
                 side_effect=OSError("active write failed"),
             ):
                 with self.assertRaisesRegex(OSError, "active write failed"):

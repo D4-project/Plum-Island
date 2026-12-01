@@ -20,7 +20,7 @@ from flask import has_request_context, request as flask_request
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
-from app.utils.index_generations import CONTROL, pinned_read
+from app.utils.index_generations import CONTROL, GUI_SEARCH_RECENT, pinned_read
 from app.utils.index_source_recovery import MISSING_SOURCES
 from app.utils.tag_reconciliation import fingerprint
 
@@ -28,6 +28,7 @@ ACTIVITY = CONTROL + "activity:"
 PACING = CONTROL + "pacing"
 LEASE_SECONDS = 30
 HEARTBEAT_SECONDS = 5
+GUI_SEARCH_COOLDOWN_SECONDS = 60
 SAMPLE_LIMIT = 256
 # Scalar timestamp reads have a new latency baseline; do not reuse v2 timings.
 SAMPLES = ACTIVITY + "samples:v3"
@@ -67,6 +68,7 @@ class ActivityLease:
     token: str = field(default_factory=lambda: uuid4().hex)
     started: float = field(default_factory=time.monotonic)
     baseline: bool = False
+    gui_search: bool = False
 
     def finish(self):
         """Release activity and record a successful comparable timing sample."""
@@ -85,12 +87,19 @@ class ActivityMonitor:
     def begin(self, kind="search", signature=None):
         """Register priority before a request reaches either search backend."""
         lease = ActivityLease(self, kind, signature)
+        lease.gui_search = (
+            kind == "search"
+            and has_request_context()
+            and flask_request.endpoint == "KVSearchView.query"
+        )
         now = time.time()
         try:
             pipe = self.raw.pipeline(transaction=False)
             pipe.get(PACING)
             pipe.zadd(ACTIVITY + kind, {lease.token: now + LEASE_SECONDS})
             pipe.set(ACTIVITY + "last", str(now))
+            if lease.gui_search:
+                pipe.set(GUI_SEARCH_RECENT, "1", ex=GUI_SEARCH_COOLDOWN_SECONDS)
             values = pipe.execute()
             state = json.loads(values[0]) if values[0] else {}
             if not isinstance(state, dict):
@@ -101,7 +110,11 @@ class ActivityMonitor:
                 "quiet",
             }
         except (redis.RedisError, ValueError, TypeError):
-            return None
+            if not lease.gui_search:
+                return None
+            # A busy writer may delay the first acknowledgement. Retry the
+            # interactive marker at the heartbeat and at request completion.
+            lease.signature = None
         with self.lock:
             self.leases[lease.token] = lease
             if self.thread is None:
@@ -122,6 +135,8 @@ class ActivityMonitor:
             pipe = self.raw.pipeline(transaction=False)
             pipe.zrem(ACTIVITY + lease.kind, lease.token)
             pipe.set(ACTIVITY + "last", str(time.time()))
+            if lease.gui_search:
+                pipe.set(GUI_SEARCH_RECENT, "1", ex=GUI_SEARCH_COOLDOWN_SECONDS)
             if lease.signature:
                 pipe.rpush(
                     SAMPLES,
@@ -156,6 +171,8 @@ class ActivityMonitor:
                                 lease.token: time.time() + LEASE_SECONDS,
                             },
                         )
+                    if any(lease.gui_search for lease in self.leases.values()):
+                        pipe.set(GUI_SEARCH_RECENT, "1", ex=GUI_SEARCH_COOLDOWN_SECONDS)
                     pipe.execute()
                 except redis.RedisError:
                     pass
@@ -167,7 +184,9 @@ _MONITORS_LOCK = threading.Lock()
 
 def monitor_for(config):
     """Use small telemetry timeouts; indexing coordination cannot break search."""
-    if not config.get("TAG_RECONCILIATION_ENABLED", True):
+    if not config.get("TAG_RECONCILIATION_ENABLED", True) and not (
+        has_request_context() and flask_request.endpoint == "KVSearchView.query"
+    ):
         return None
     if not config.get("KVROCKS_HOST") or not config.get("KVROCKS_PORT"):
         return None

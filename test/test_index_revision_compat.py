@@ -20,20 +20,18 @@ COPY_FIX_BUILD = (
 class StorageRevisionTest(unittest.TestCase):
     """A storage fix must neither invalidate frozen inputs nor hide new code."""
 
-    def test_reverse_read_adapter_keeps_pre_fix_frozen_revision(self):
-        """The allowlist addition must not restart existing retagging work."""
-        root = Path(__file__).resolve().parents[1] / "webapp" / "app" / "utils"
-        original = Path.read_text
-        current = code_revision()
-
-        def before_fix(path, *args, **kwargs):
-            content = original(path, *args, **kwargs)
-            if path == root / "index_generations.py":
-                content = content.replace('        "zrevrangebyscore",\n', '')
-            return content
-
-        with patch.object(Path, "read_text", before_fix):
-            self.assertEqual(current, code_revision())
+    def test_batched_writer_keeps_deployed_reverse_read_revision(self):
+        """A frozen job from the deployed reader resumes after the writer update."""
+        deployed = (
+            "ea3f202f66030c12cc27abb497c9bc921f99d6640f82b8a33edc39499fde65ab5"
+            "789d3e7075f0b0358e3037f80014ea3105d2abaedcf31f6385668f8cc11bd65"
+        )
+        canonical = (
+            "a45819bf65c1334c10292103b5adf8fe9806c75e3f38ed02fa1c289211ad4946"
+            "502d749b9d26a483ffe9100ddc68fe31564608ccbbd992aacdb537802d3984aa"
+        )
+        self.assertEqual(compatible_code_revision(deployed), canonical)
+        self.assertEqual(code_revision(), canonical)
 
     def test_copy_fix_keeps_published_coverage_and_frozen_revision(self):
         """Existing jobs and document coverage use the pre-fix fingerprint."""

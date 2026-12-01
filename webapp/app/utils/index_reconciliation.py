@@ -15,6 +15,7 @@ try:
     from .index_generations import (
         ACTIVE,
         CONTROL,
+        GUI_SEARCH_RECENT,
         GenerationClient,
         file_lock,
         read_json,
@@ -29,6 +30,7 @@ except ImportError:
     from index_generations import (
         ACTIVE,
         CONTROL,
+        GUI_SEARCH_RECENT,
         GenerationClient,
         file_lock,
         read_json,
@@ -77,6 +79,8 @@ logger = logging.getLogger(__name__)
 DESIRED = CONTROL + "desired"
 DESIRED_REVISION = CONTROL + "desired_revision"
 RETAG_POLL_SECONDS = 0.25
+INGEST_IDLE_BATCH_SIZE = 32
+INGEST_BATCH_BYTES = 256 * 1024
 
 
 class SnapshotInvalid(ValueError):
@@ -124,20 +128,29 @@ def index_for(client):
 
 def load_document(client, uid, *, preserve_storage=False):
     """Reconstruct normalized fields and accumulated timestamps in one batch."""
+    return _load_documents(client, [uid], preserve_storage=preserve_storage)[0]
+
+
+def _load_documents(client, uids, *, preserve_storage=False):
+    """Fetch before-images together, in journal order."""
     pipe = client.pipeline(transaction=False)
-    pipe.hgetall(f"doc:{uid}")
-    for field in FIELDS:
-        pipe.smembers(f"{field}s:{uid}")
-    pipe.get(f"contributions:{uid}")
-    values = pipe.execute()
-    document = dict(values[0], uid=uid, id=uid)
-    document.update({field: sorted(items) for field, items in zip(FIELDS, values[1:])})
-    if not preserve_storage:
-        document.pop("nse_marker", None)
-        if not document["engine"]:
-            document["engine"] = ["nmap"]
-    document["_contributions"] = json.loads(values[-1]) if values[-1] else {}
-    return document
+    for uid in uids:
+        pipe.hgetall(f"doc:{uid}")
+        for field in FIELDS:
+            pipe.smembers(f"{field}s:{uid}")
+        pipe.get(f"contributions:{uid}")
+    values = iter(pipe.execute())
+    documents = []
+    for uid in uids:
+        document = dict(next(values), uid=uid, id=uid)
+        document.update((field, sorted(next(values))) for field in FIELDS)
+        if not preserve_storage:
+            document.pop("nse_marker", None)
+            if not document["engine"]:
+                document["engine"] = ["nmap"]
+        document["_contributions"] = json.loads(next(values) or "{}")
+        documents.append(document)
+    return documents
 
 
 def coverage_profile(snapshot):
@@ -155,14 +168,9 @@ def parsed_source(source, snapshot):
 
 def merge_history(document, before):
     """Merge source dates with accumulated Kvrocks history, never overwrite it."""
-    normalize = KVrocksIndexer.normalize_timestamp
-    for field, operation in (("first_seen", min), ("last_seen", max)):
-        values = [
-            normalize(value) for value in (document.get(field), before.get(field))
-        ]
-        values = [value for value in values if value is not None]
-        if values:
-            document[field] = operation(values)
+    first, last = KVrocksIndexer.merged_seen_range(document, before)
+    if first is not None:
+        document.update(first_seen=first, last_seen=last)
 
 
 def unchanged_capture_fields(before, document):
@@ -190,8 +198,7 @@ def unchanged_capture_fields(before, document):
     )
 
 
-def queue_capture_coverage(raw, pipe, uid, snapshot, rule_drift):
-    """Store the shared coverage profile before linking the capture to it."""
+def _store_coverage_profile(raw, snapshot, rule_drift):
     profile = coverage_profile(snapshot)
     if rule_drift:
         profile["rule_revision"] = snapshot["revision"]
@@ -201,10 +208,20 @@ def queue_capture_coverage(raw, pipe, uid, snapshot, rule_drift):
         json.dumps(profile, sort_keys=True),
         nx=True,
     )
+    return profile_id
+
+
+def _queue_coverage_link(pipe, uid, profile_id, rule_drift):
     pipe.set(f"coverage:{uid}", profile_id)
     if rule_drift is not None:
         update_drift = pipe.sadd if rule_drift else pipe.srem
         update_drift("rule_drift", uid)
+
+
+def queue_capture_coverage(raw, pipe, uid, snapshot, rule_drift):
+    """Store the shared coverage profile before linking the capture to it."""
+    profile_id = _store_coverage_profile(raw, snapshot, rule_drift)
+    _queue_coverage_link(pipe, uid, profile_id, rule_drift)
 
 
 def save_reparse_delta(client, document, contributions, snapshot, before, rule_drift):
@@ -252,103 +269,170 @@ def save_document(
         indexer.add_documents_batch([document])
     else:
         indexer.replace_field_values_batch("tag", [document])
-    previous_contributions = client.get(f"contributions:{uid}")
-    previous_contributions = (
-        json.loads(previous_contributions) if previous_contributions else {}
+    previous = json.loads(client.get(f"contributions:{uid}") or "{}")
+    profile_id = (
+        _store_coverage_profile(client.raw, snapshot, rule_drift)
+        if full or rule_drift is not None
+        else None
     )
     pipe = client.pipeline()
-    for rule_id in previous_contributions:
-        pipe.srem(f"rule_matches:{rule_id}", uid)
-    for rule_id in contributions:
-        pipe.sadd(f"rule_matches:{rule_id}", uid)
-    if full or rule_drift is not None:
-        queue_capture_coverage(client.raw, pipe, uid, snapshot, rule_drift)
-    if "scan_port" in document:
-        queue_scan_port(pipe, uid, document["scan_port"])
-    pipe.set(f"contributions:{uid}", json.dumps(contributions, sort_keys=True))
+    _queue_document_metadata(
+        pipe, document, contributions, previous, profile_id, rule_drift
+    )
     pipe.execute()
 
 
-def ingest_sources(raw, sources, fallback_snapshot, *, live_snapshot=None):
-    """Journal before changing the active index; export retry remains idempotent."""
-    plan = None
-    generation = None
+def _queue_document_metadata(
+    pipe, document, contributions, previous, profile_id, rule_drift
+):
+    """Keep tag contributions, coverage and port evidence in the same commit."""
+    uid = document["uid"]
+    for rule_id in previous:
+        pipe.srem(f"rule_matches:{rule_id}", uid)
+    for rule_id in contributions:
+        pipe.sadd(f"rule_matches:{rule_id}", uid)
+    if profile_id is not None:
+        _queue_coverage_link(pipe, uid, profile_id, rule_drift)
+    if "scan_port" in document:
+        queue_scan_port(pipe, uid, document["scan_port"])
+    pipe.set(f"contributions:{uid}", json.dumps(contributions, sort_keys=True))
+
+
+def _source_groups(sources):
+    """Bound preparation in memory. A repeated UID must see its previous write."""
+    group, uids, size = [], set(), 0
     for source in sources:
-        while True:
-            active = raw.get(ACTIVE) or ""
+        uid = source["id"]
+        length = len(json.dumps(source, ensure_ascii=True))
+        if group and (
+            len(group) >= INGEST_IDLE_BATCH_SIZE
+            or uid in uids
+            or size + length > INGEST_BATCH_BYTES
+        ):
+            yield group
+            group, uids, size = [], set(), 0
+        group.append(source)
+        uids.add(uid)
+        size += length
+    if group:
+        yield group
+
+
+def _ingestion_plan(raw, fallback_snapshot, live_snapshot):
+    """Prefer live rules while keeping an invalid update out of ingestion."""
+    published = read_json(raw, "published", fallback_snapshot)
+    snapshot = live_snapshot or published
+    try:
+        plan = RulePlan(snapshot)
+    except ValueError:
+        if snapshot == published:
+            raise
+        logger.warning(
+            "New detection rules are invalid; continuing ingestion with published rules",
+            exc_info=True,
+        )
+        return RulePlan(published), False, False
+    return (
+        plan,
+        snapshot["revision"] != published["revision"],
+        live_snapshot is not None,
+    )
+
+
+def _prepare_observation(source, plan):
+    """Calculate fields and rule contributions before taking the write lock."""
+    document = parsed_source(source, plan.snapshot)
+    tags, contributions = plan.evaluate(document, force=True, source=source)
+    document["tag"] = tags
+    document["scan_port"] = build_scan_port(
+        source, document, plan, contributions=contributions
+    )
+    return source, document, contributions
+
+
+def ingest_sources(
+    raw, sources, fallback_snapshot, *, live_snapshot=None, on_batch=None
+):
+    """Journal and commit bounded groups, switching to single writes for GUI readers."""
+    plan = generation = None
+    for group in _source_groups(sources):
+        offset = 0
+        prepared = []
+        while offset < len(group):
+            active, recent = raw.mget(ACTIVE, GUI_SEARCH_RECENT)
+            active = active or ""
             if plan is None or generation != active:
-                published = read_json(raw, "published", fallback_snapshot)
-                snapshot = live_snapshot or published
-                journal_live_rules = live_snapshot is not None
-                try:
-                    plan = RulePlan(snapshot)
-                except ValueError:
-                    if snapshot == published:
-                        raise
-                    logger.warning(
-                        "New detection rules are invalid; continuing ingestion with published rules",
-                        exc_info=True,
-                    )
-                    plan = RulePlan(published)
-                    snapshot = published
-                    journal_live_rules = False
-                generation = active
-                rule_drift = snapshot.get("revision") != published.get("revision")
-            else:
-                snapshot = plan.snapshot
-            document = parsed_source(source, snapshot)
-            tags, contributions = plan.evaluate(document, force=True, source=source)
-            document["tag"] = tags
-            document["scan_port"] = build_scan_port(
-                source, document, plan, contributions=contributions
-            )
-            with write_barrier():
-                if (raw.get(ACTIVE) or "") != generation:
-                    continue
-                _ingest_document(
-                    raw,
-                    source,
-                    generation,
-                    snapshot,
-                    document,
-                    contributions,
-                    rule_drift=rule_drift,
-                    journal_live_rules=journal_live_rules,
+                plan, drift, journal_live = _ingestion_plan(
+                    raw, fallback_snapshot, live_snapshot
                 )
-            break
+                generation = active
+                prepared.clear()
+            if not prepared:
+                limit = 1 if recent else INGEST_IDLE_BATCH_SIZE
+                prepared = [
+                    _prepare_observation(source, plan)
+                    for source in group[offset : offset + limit]
+                ]
+            with write_barrier():
+                active, recent = raw.mget(ACTIVE, GUI_SEARCH_RECENT)
+                if (active or "") != generation:
+                    prepared.clear()
+                    continue
+                interactive = bool(recent)
+                batch = prepared[:1] if interactive else prepared
+                _ingest_batch(
+                    raw, generation, plan.snapshot, batch, drift, journal_live
+                )
+            count = len(batch)
+            offset += count
+            prepared = prepared[count:]
+            if on_batch is not None:
+                on_batch(count, interactive)
 
 
-def _ingest_document(
-    raw,
-    source,
-    generation,
-    snapshot,
-    document,
-    contributions,
-    *,
-    rule_drift,
-    journal_live_rules,
-):  # pylint: disable=too-many-arguments
-    """Journal and write one precomputed capture under the barrier."""
+def _ingest_batch(raw, generation, snapshot, batch, rule_drift, journal_live_rules):
+    """Caller owns the write barrier. Keep journal-before-write and input order."""
     client = GenerationClient(raw, generation, writable=True)
     job = read_json(raw, "job")
-    uid = document["uid"]
-    old = load_document(client, uid)
+    documents = [document for _, document, _ in batch]
+    uids = [document["uid"] for document in documents]
     if job and job["phase"] != "done":
         journal = journal_id(job)
-        raw.srem(CONTROL + "deleted:" + journal, uid)
-        entry = {"source": source, "before": old}
-        if journal_live_rules and snapshot["revision"] != processing_revision(job):
-            revision = snapshot["revision"]
+        before = _load_documents(client, uids)
+        pipe = raw.pipeline(transaction=True)
+        pipe.srem(CONTROL + "deleted:" + journal, *uids)
+        revision = snapshot["revision"]
+        keep_revision = journal_live_rules and revision != processing_revision(job)
+        if keep_revision:
             rules_key = CONTROL + "journal_rules:" + journal
             if not raw.hexists(rules_key, revision):
-                raw.hset(rules_key, revision, json.dumps(snapshot, sort_keys=True))
-            entry["rule_revision"] = revision
-        raw.rpush(CONTROL + "journal:" + journal, json.dumps(entry))
-    save_document(client, document, contributions, snapshot, rule_drift=rule_drift)
+                pipe.hset(rules_key, revision, json.dumps(snapshot, sort_keys=True))
+        entries = []
+        for (source, _, _), image in zip(batch, before):
+            entry = {"source": source, "before": image}
+            if keep_revision:
+                entry["rule_revision"] = revision
+            entries.append(json.dumps(entry))
+        pipe.rpush(CONTROL + "journal:" + journal, *entries)
+        pipe.execute()
+        previous = [image["_contributions"] for image in before]
+    else:
+        pipe = client.pipeline(transaction=False)
+        for uid in uids:
+            pipe.get(f"contributions:{uid}")
+        previous = [json.loads(value or "{}") for value in pipe.execute()]
+
+    index_for(client).add_documents_batch(documents)
+    profile_id = _store_coverage_profile(raw, snapshot, rule_drift)
+    pipe = client.pipeline()
+    for (_, document, contributions), old in zip(batch, previous):
+        _queue_document_metadata(
+            pipe, document, contributions, old, profile_id, rule_drift
+        )
+    pipe.execute()
 
 
-def ingest_indexer_sources(indexer, sources, *, live_snapshot=None):
+def ingest_indexer_sources(indexer, sources, *, live_snapshot=None, on_batch=None):
     """Use the managed writer when enabled; leave legacy adapters unchanged."""
     if getattr(indexer, "accepts_source_documents", False) is not True:
         return False
@@ -356,7 +440,11 @@ def ingest_indexer_sources(indexer, sources, *, live_snapshot=None):
     if desired is None:
         return False
     ingest_sources(
-        indexer.raw, sources, desired, live_snapshot=live_snapshot or desired
+        indexer.raw,
+        sources,
+        desired,
+        live_snapshot=live_snapshot or desired,
+        on_batch=on_batch,
     )
     return True
 

@@ -21,6 +21,15 @@ class ExportTelemetryTest(unittest.TestCase):
                     self.assertTrue(state["active"])
                     self.assertEqual(state["stage"], "kvrocks_ingest")
                     self.assertEqual(state["job_id"], 42)
+                    telemetry.record_ingest_batch(32, False)
+                    self.assertEqual(
+                        telemetry.read_progress()["kvrocks_last_batch_size"], 32
+                    )
+                    telemetry.record_ingest_batch(1, True)
+                    self.assertEqual(
+                        telemetry.read_progress()["kvrocks_write_mode"], "interactive"
+                    )
+                    telemetry.record_ingest_batch(1, True)
                 telemetry.progress(jobs_completed=1, documents_completed=10)
                 return {}
 
@@ -28,6 +37,8 @@ class ExportTelemetryTest(unittest.TestCase):
             state = telemetry.read_progress()
             self.assertFalse(state["active"])
             self.assertEqual(state["jobs_completed"], 1)
+            self.assertEqual(state["kvrocks_bulk_documents"], 32)
+            self.assertEqual(state["kvrocks_interactive_documents"], 2)
             self.assertEqual(state["timings"]["kvrocks_ingest"]["calls"], 1)
             self.assertIsNone(telemetry.CURRENT.get())
 

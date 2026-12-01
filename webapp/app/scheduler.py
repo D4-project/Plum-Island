@@ -58,7 +58,7 @@ from .utils.kvrocks import KVrocksIndexer
 from .utils.index_activity import prioritized_read as pinned_read, prioritized_ingestion
 from .utils.index_reconciliation import ingest_indexer_sources
 from .utils.index_supervisor import IndexSupervisor
-from .utils.export_telemetry import measured, measured_export, stage, progress
+from .utils.export_telemetry import measured, measured_export, stage, progress, record_ingest_batch
 from .utils.result_parser import parse_json, prepare_kvrocks_document
 from .utils.reports import (
     build_report_markdown,
@@ -2720,6 +2720,7 @@ def _finalize_ready_export_jobs(job_states, export_context):
                     export_context.kvrocks_idx,
                     meili_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE],
                     live_snapshot=export_context.live_rule_snapshot,
+                    on_batch=record_ingest_batch,
                 )
                 if not managed:
                     export_context.kvrocks_idx.add_documents_batch(

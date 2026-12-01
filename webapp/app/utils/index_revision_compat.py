@@ -8,6 +8,15 @@ Do not add a general bypass: frozen jobs and published coverage depend on this.
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Adaptive live writes retain the journal format, parsed fields and rules.
+    # An out-of-order replay now keeps the same date interval as the live write.
+    (
+        "68ea8e9982d35d0999686526a9f6b993ee3421370d963afa08e1ca131b591077"
+        "53d372477c239847ad482aee660205d04cc462a7e716dca8bae8cc7d339b228f"
+    ): (
+        "a45819bf65c1334c10292103b5adf8fe9806c75e3f38ed02fa1c289211ad4946"
+        "502d749b9d26a483ffe9100ddc68fe31564608ccbbd992aacdb537802d3984aa"
+    ),
     # f535390 only enables ZREVRANGEBYSCORE in the generation read adapter.
     # All ten fingerprinted files otherwise match 7c0ce89 exactly. Preserve
     # its canonical revision (including the existing port-evidence alias).

@@ -17,6 +17,7 @@ import fcntl
 
 CONTROL = "plum:reconciliation:"
 ACTIVE = CONTROL + "active"
+GUI_SEARCH_RECENT = CONTROL + "activity:gui_search_recent"
 READER_SCOPE = ContextVar("plum_index_reader_scope", default=None)
 
 
