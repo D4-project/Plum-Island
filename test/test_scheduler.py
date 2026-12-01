@@ -14,6 +14,7 @@ import tempfile
 import uuid
 from contextlib import closing
 from datetime import datetime, timedelta
+from functools import lru_cache
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
@@ -25,21 +26,29 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(BASE_DIR, "webapp"))
 
 
+@lru_cache(maxsize=1)
+def isolated_scheduler():
+    """Share the startup mocks for tests of the same scheduler module."""
+    with (
+        mock.patch("apscheduler.schedulers.background.BackgroundScheduler.start"),
+        mock.patch("meilisearch.Client") as client,
+        mock.patch("app.utils.kvrocks.KVrocksIndexer") as kvrocks_indexer,
+    ):
+        client.return_value.index.return_value.get_searchable_attributes.return_value = (
+            []
+        )
+        return importlib.import_module("app.scheduler"), client, kvrocks_indexer
+
+
 class StalledJobWatchdogTest(TestCase):
     """Tests for the scheduler's two-hour stalled-job watchdog."""
 
     @classmethod
     def setUpClass(cls):
         """Import scheduler with external services mocked."""
-        with mock.patch("meilisearch.Client") as client, mock.patch(
-            "app.utils.kvrocks.KVrocksIndexer"
-        ) as kvrocks_indexer:
-            client.return_value.index.return_value.get_searchable_attributes.return_value = (
-                []
-            )
-            cls.scheduler = importlib.import_module("app.scheduler")
-            cls.meili_client_constructor = client
-            cls.kvrocks_indexer_constructor = kvrocks_indexer
+        cls.scheduler, cls.meili_client_constructor, cls.kvrocks_indexer_constructor = (
+            isolated_scheduler()
+        )
 
     def _export_context(self, meili_index, kvrocks_index):
         """Build isolated export dependencies for state-machine tests."""
@@ -1572,6 +1581,18 @@ class StalledJobWatchdogTest(TestCase):
         )
         self.assertEqual(session.no_autoflush.__enter__.call_count, 3)
 
+    def _resume_export_fixture(self, context, task_uid, jobs):
+        """Check status against the supplied rows and an empty successor queue."""
+        with mock.patch.object(
+            self.scheduler, "_load_export_job_states", return_value=jobs
+        ), mock.patch.object(
+            self.scheduler, "_advance_new_meili_export",
+            return_value=self.scheduler._export_summary(0),
+        ), mock.patch.object(self.scheduler, "_persist_meili_export_states"), mock.patch(
+            "app.utils.index_activity.monitor_for", return_value=None
+        ):
+            return self.scheduler._resume_persisted_export(context, [task_uid])
+
     def test_persisted_pending_task_never_writes_kvrocks(self):
         """Queued task remains attached to job without Kvrocks mutation."""
         meili_index = mock.Mock()
@@ -1589,13 +1610,13 @@ class StalledJobWatchdogTest(TestCase):
             "total": 1,
         }
 
-        result = self.scheduler._process_persisted_meili_task(
+        result = self._resume_export_fixture(
             self._export_context(meili_index, kvrocks_index),
             42,
             [job_state],
         )
 
-        self.assertEqual(result["status"], "enqueued")
+        self.assertEqual(result["meili_tasks_pending"], 1)
         self.assertEqual(job_state["task_uid"], 42)
         self.assertFalse(job_state["exported"])
         meili_index.add_documents.assert_not_called()
@@ -1637,7 +1658,7 @@ class StalledJobWatchdogTest(TestCase):
                 batch_state,
             )
 
-        self.assertEqual(persisted_task_uids, [45])
+        self.assertEqual(persisted_task_uids, [None, 45])
         self.assertEqual(job_state["task_uid"], 45)
         self.assertEqual(summary["meili_tasks_pending"], 1)
         self.assertEqual(summary["documents_submitted"], 1)
@@ -1792,10 +1813,11 @@ class StalledJobWatchdogTest(TestCase):
             return_value=self.scheduler._export_summary(1),
         ):
 
-            def preparing(_context, loaded):
+            def preparing(_context, loaded, *, lookahead):
                 """Provide the preparing test fixture."""
                 monitor.return_value.begin.assert_called_once_with("ingestion", None)
                 monitor.return_value.begin.return_value.finish.assert_not_called()
+                self.assertFalse(lookahead)
                 self.assertEqual(loaded, states)
                 return {"documents": [{"id": "one"}]}
 
@@ -1848,13 +1870,13 @@ class StalledJobWatchdogTest(TestCase):
             "_load_job_export_documents",
             side_effect=lambda *args, **kwargs: calls.append("load") or [source],
         ):
-            result = self.scheduler._process_persisted_meili_task(
+            result = self._resume_export_fixture(
                 context,
                 42,
                 [job_state],
             )
 
-        self.assertEqual(result["status"], "succeeded")
+        self.assertNotIn("errors", result)
         self.assertEqual(result["documents_exported"], 1)
         self.assertEqual(calls, ["meili", "load", "kvrocks"])
         [indexed] = kvrocks_index.add_documents_batch.call_args.args[0]
@@ -1913,13 +1935,13 @@ class StalledJobWatchdogTest(TestCase):
             "total": 3000,
         }
 
-        result = self.scheduler._process_persisted_meili_task(
+        result = self._resume_export_fixture(
             self._export_context(meili_index, kvrocks_index),
             46,
             [job_state],
         )
 
-        self.assertEqual(result["status"], "succeeded")
+        self.assertNotIn("errors", result)
         self.assertEqual(result["documents_exported"], 0)
         self.assertIsNone(job_state["task_uid"])
         self.assertEqual(job_state["submitted"], 2500)
@@ -1943,13 +1965,13 @@ class StalledJobWatchdogTest(TestCase):
             "total": 1,
         }
 
-        result = self.scheduler._process_persisted_meili_task(
+        result = self._resume_export_fixture(
             self._export_context(meili_index, kvrocks_index),
             43,
             [job_state],
         )
 
-        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["errors"], 1)
         self.assertIsNone(job_state["task_uid"])
         self.assertEqual(job_state["submitted"], 0)
         self.assertIsNone(job_state["total"])

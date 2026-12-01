@@ -1235,6 +1235,7 @@ class Api(BaseApi):
             job_bot.exported = True
             job_bot.meili_task_uid = None
             job_bot.meili_documents_submitted = 0
+            job_bot.meili_submission_start = None
             job_bot.meili_documents_total = None
         job_bot.finished = True
         job_bot.active = False

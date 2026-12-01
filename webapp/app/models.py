@@ -284,6 +284,7 @@ class Jobs(Model):
     finished = Column(Boolean, default=False)  # True if Job was successfull
     exported = Column(Boolean, default=False)  # True if result was exported
     meili_task_uid = Column(Integer, nullable=True)
+    meili_submission_start = Column(Integer, nullable=True)
     meili_documents_submitted = Column(Integer, default=0, nullable=False)
     meili_documents_total = Column(Integer, nullable=True)
     report_document_count = Column(BigInteger, nullable=True)

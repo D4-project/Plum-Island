@@ -17,6 +17,7 @@ import copy
 import re
 import threading
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -56,7 +57,8 @@ from .utils.mutils import compute_scan_unit_count_list
 from .utils.domains import is_hostname_syntax
 from .utils.kvrocks import KVrocksIndexer
 from .utils.index_activity import prioritized_read as pinned_read, prioritized_ingestion
-from .utils.index_reconciliation import ingest_indexer_sources
+from .utils.index_generations import file_lock
+from .utils.index_reconciliation import ingest_indexer_sources, state_directory
 from .utils.index_supervisor import IndexSupervisor
 from .utils.export_telemetry import measured, measured_export, stage, progress, record_ingest_batch
 from .utils.result_parser import is_external_ip, parse_json, prepare_kvrocks_document
@@ -2621,6 +2623,7 @@ def _export_job_state(job_data):
         "uid": job_data.uid,
         "exported": bool(job_data.exported),
         "task_uid": job_data.meili_task_uid,
+        "start": job_data.meili_submission_start,
         "submitted": int(job_data.meili_documents_submitted or 0),
         "total": job_data.meili_documents_total,
     }
@@ -2671,7 +2674,8 @@ def _load_job_export_documents(
 
 
 def _reset_meili_export_state(job_state):
-    """Forget failed submission state so entire job can be safely upserted again."""
+    """Clear the export checkpoint for a finished job or a legacy retry."""
+    job_state["start"] = None
     job_state["task_uid"] = None
     job_state["submitted"] = 0
     job_state["total"] = None
@@ -2680,16 +2684,20 @@ def _reset_meili_export_state(job_state):
 @measured("sql_persist")
 def _persist_meili_export_states(job_states):
     """Persist external Meilisearch state before scheduler yields control."""
-    for job_state in job_states:
-        db.session.query(Jobs).filter(Jobs.id == job_state["id"]).update(
+    db.session.bulk_update_mappings(
+        Jobs,
+        [
             {
-                Jobs.exported: job_state["exported"],
-                Jobs.meili_task_uid: job_state["task_uid"],
-                Jobs.meili_documents_submitted: job_state["submitted"],
-                Jobs.meili_documents_total: job_state["total"],
-            },
-            synchronize_session=False,
-        )
+                "id": job["id"],
+                "exported": job["exported"],
+                "meili_task_uid": job["task_uid"],
+                "meili_submission_start": job.get("start"),
+                "meili_documents_submitted": job["submitted"],
+                "meili_documents_total": job["total"],
+            }
+            for job in job_states
+        ],
+    )
     db.session.commit()
 
 
@@ -2745,42 +2753,6 @@ def _finalize_ready_export_jobs(job_states, export_context):
     return documents_exported, jobs_exported
 
 
-def _process_persisted_meili_task(
-    export_context,
-    task_uid,
-    job_states,
-):
-    """Check one task once; never resubmit or write Kvrocks while pending."""
-    with stage("meili_task_check", task_uid=task_uid):
-        completed_task = export_context.meili_idx.get_task(task_uid)
-    task_status = str(getattr(completed_task, "status", "")).lower()
-    if task_status in ("enqueued", "processing"):
-        return {
-            "status": task_status,
-            "documents_exported": 0,
-            "jobs_exported": 0,
-        }
-    if task_status != "succeeded":
-        for job_state in job_states:
-            _reset_meili_export_state(job_state)
-        return {
-            "status": task_status or "unknown",
-            "error": getattr(completed_task, "error", None),
-            "documents_exported": 0,
-            "jobs_exported": 0,
-        }
-
-    documents_exported, jobs_exported = _finalize_ready_export_jobs(
-        job_states,
-        export_context,
-    )
-    return {
-        "status": "succeeded",
-        "documents_exported": documents_exported,
-        "jobs_exported": jobs_exported,
-    }
-
-
 @measured("sql_load_jobs")
 def _load_export_job_states(task_uid=None):
     """Load eligible job state, optionally restricted to one Meili task."""
@@ -2789,6 +2761,7 @@ def _load_export_job_states(task_uid=None):
         Jobs.uid,
         Jobs.exported,
         Jobs.meili_task_uid,
+        Jobs.meili_submission_start,
         Jobs.meili_documents_submitted,
         Jobs.meili_documents_total,
     ).filter(
@@ -2797,9 +2770,13 @@ def _load_export_job_states(task_uid=None):
         Jobs.finished == True,
     )
     if task_uid is None:
-        query = query.filter(Jobs.meili_task_uid == None).order_by(Jobs.id)
+        query = query.filter(Jobs.meili_task_uid == None)
     else:
-        query = query.filter(Jobs.meili_task_uid == task_uid).order_by(Jobs.id)
+        query = query.filter(Jobs.meili_task_uid == task_uid)
+    # Finish a split report before a newly arrived lower-ID job. Keep that
+    # order when replaying a reservation and when writing its results to KV.
+    offset = func.coalesce(Jobs.meili_submission_start, Jobs.meili_documents_submitted)
+    query = query.order_by((offset > 0).desc(), Jobs.id)
     states = [_export_job_state(row) for row in query.yield_per(100)]
     db.session.commit()
     db.session.remove()
@@ -2885,46 +2862,69 @@ def _load_pending_meili_task_uids():
 
 @prioritized_ingestion
 def _resume_persisted_export(export_context, pending_task_uids):
-    """Advance oldest persisted task once without resubmitting its documents."""
-    if len(pending_task_uids) > 1:
-        logger.warning(
-            "Multiple persisted Meilisearch export tasks found: %s",
-            pending_task_uids,
-        )
+    """Submit at most one successor after Meili success, then finish the oldest."""
     task_uid = pending_task_uids[0]
-    job_states = _load_export_job_states(task_uid)
-    result = _process_persisted_meili_task(
-        export_context,
-        task_uid,
-        job_states,
-    )
-    if result["status"] in ("enqueued", "processing"):
-        logger.info(
-            "Meilisearch export task %s remains %s; deferring Kvrocks "
-            "and job completion to next scheduler tick",
-            task_uid,
-            result["status"],
-        )
-        return _export_summary(len(job_states), pending_tasks=1)
+    jobs = _load_export_job_states(task_uid)
+    with stage("meili_task_check", task_uid=task_uid):
+        task = export_context.meili_idx.get_task(task_uid)
+    status = str(task.status).lower()
+    if status in ("enqueued", "processing"):
+        logger.info("Meilisearch export task %s remains %s", task_uid, status)
+        return _export_summary(len(jobs), pending_tasks=len(pending_task_uids))
 
-    _persist_meili_export_states(job_states)
-    if result["status"] != "succeeded":
+    if status != "succeeded":
+        for job in jobs:
+            # Retry a known range exactly. Older submissions only stored the end.
+            if job.get("start") is None:
+                _reset_meili_export_state(job)
+            else:
+                job["task_uid"] = None
+        _persist_meili_export_states(jobs)
         logger.error(
             "Meilisearch export task %s ended with status %s: %s",
             task_uid,
-            result["status"],
-            result.get("error") or "no error details",
+            status,
+            getattr(task, "error", None),
         )
-        return _export_summary(len(job_states), errors=1)
-    return _export_summary(
-        len(job_states),
-        documents_exported=result["documents_exported"],
-        jobs_exported=result["jobs_exported"],
-    )
+        return _export_summary(len(jobs), errors=1)
+
+    ready, partial = [], []
+    for job in jobs:
+        if job["submitted"] == job["total"]:
+            ready.append(job)
+        else:
+            job.update(task_uid=None, start=None)
+            partial.append(job)
+    if partial:
+        _persist_meili_export_states(partial)
+
+    summary = _export_summary(0, pending_tasks=len(pending_task_uids) - 1)
+    if len(pending_task_uids) == 1:
+        try:
+            summary = _advance_new_meili_export(export_context, lookahead=True)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # A bad new archive, lost HTTP reply or failed reservation must
+            # still allow the already-confirmed reports to become searchable.
+            db.session.rollback()
+            logger.exception("Unable to submit the next Meilisearch export batch")
+            summary = _export_summary(0, errors=1)
+    if ready:
+        progress(task_uid=task_uid, kvrocks_task_uid=task_uid)
+        documents, finished = _finalize_ready_export_jobs(ready, export_context)
+        _persist_meili_export_states(ready)
+        summary["documents_integrated"] += documents
+        summary["documents_exported"] += documents
+        summary["jobs_marked_exported"] += finished
+        progress(
+            documents_completed=summary["documents_integrated"],
+            jobs_completed=summary["jobs_marked_exported"],
+        )
+    summary["jobs_scanned"] += len(jobs)
+    return summary
 
 
-def _prepare_meili_export_batch(export_context, job_states):
-    """Build next bounded batch while finalizing already-confirmed jobs."""
+def _prepare_meili_export_batch(export_context, job_states, *, lookahead=False):
+    """Build one batch or reproduce the exact ranges reserved before an interruption."""
     batch_state = {
         "documents": [],
         "jobs": [],
@@ -2943,6 +2943,18 @@ def _prepare_meili_export_batch(export_context, job_states):
             counters=batch_state,
         )
         document_total = len(meili_documents)
+        if job_state.get("start") is not None:
+            start, end = job_state["start"], job_state["submitted"]
+            if (
+                document_total != job_state["total"]
+                or not 0 <= start < end <= document_total
+            ):
+                raise MeiliExportTaskError(
+                    f"Reserved range changed for job {job_state['uid']}"
+                )
+            batch_state["documents"].extend(meili_documents[start:end])
+            batch_state["jobs"].append(job_state)
+            continue
         if job_state["total"] is not None and job_state["total"] != document_total:
             logger.warning(
                 "Job %s document count changed from %s to %s; restarting "
@@ -2956,6 +2968,9 @@ def _prepare_meili_export_batch(export_context, job_states):
         job_state["submitted"] = min(job_state["submitted"], document_total)
 
         if job_state["submitted"] >= document_total:
+            if lookahead and document_total:
+                # Finalize this older checkpoint on a serial tick.
+                break
             ready_states.append(job_state)
             continue
 
@@ -2963,6 +2978,7 @@ def _prepare_meili_export_batch(export_context, job_states):
         contribution = min(capacity, document_total - job_state["submitted"])
         start = job_state["submitted"]
         batch_state["documents"].extend(meili_documents[start : start + contribution])
+        job_state["start"] = start
         job_state["submitted"] += contribution
         batch_state["jobs"].append(job_state)
         if len(batch_state["documents"]) >= MEILI_EXPORT_BATCH_SIZE:
@@ -2977,11 +2993,13 @@ def _prepare_meili_export_batch(export_context, job_states):
 
 def _submit_meili_export_batch(export_context, jobs_scanned, batch_state):
     """Submit and persist one batch, then yield until the next scheduler tick."""
+    if not batch_state.get("reserved"):
+        _persist_meili_export_states(batch_state["jobs"])
     with stage("meili_submit"):
         task_uid = _get_meili_task_uid(
             export_context.meili_idx.add_documents(batch_state["documents"])
         )
-    progress(task_uid=task_uid)
+    progress(task_uid=task_uid, meili_submitted_task_uid=task_uid)
     for job_state in batch_state["jobs"]:
         job_state["task_uid"] = task_uid
     _persist_meili_export_states(batch_state["jobs"])
@@ -3004,18 +3022,41 @@ def _submit_meili_export_batch(export_context, jobs_scanned, batch_state):
     )
 
 
-def _advance_new_meili_export(export_context):
-    """Prepare and submit one new batch when no server task is outstanding."""
+def _advance_new_meili_export(export_context, *, lookahead=False):
+    """Resume reserved slices before admitting any new reports."""
     job_states = _load_export_job_states()
     if not job_states:
         return _export_summary(0)
-    return _advance_loaded_meili_export(export_context, job_states)
+    reserved = [job for job in job_states if job.get("start") is not None]
+    if reserved:
+        # A previous POST might have succeeded just before the UID was saved.
+        # Let any unacknowledged write settle before replaying the same upserts.
+        tasks = export_context.meili_idx.get_tasks(
+            {
+                "statuses": ["enqueued", "processing"],
+                "types": ["documentAdditionOrUpdate"],
+                "limit": 1,
+            }
+        )
+        if tasks.results:
+            return _export_summary(len(reserved), pending_tasks=1)
+    return _advance_loaded_meili_export(
+        export_context,
+        reserved or job_states,
+        reserved=bool(reserved),
+        lookahead=lookahead,
+    )
 
 
 @prioritized_ingestion
-def _advance_loaded_meili_export(export_context, job_states):
+def _advance_loaded_meili_export(
+    export_context, job_states, *, reserved=False, lookahead=False
+):
     """Prioritize real ingestion without resetting idle time for empty ticks."""
-    batch_state = _prepare_meili_export_batch(export_context, job_states)
+    batch_state = _prepare_meili_export_batch(
+        export_context, job_states, lookahead=lookahead
+    )
+    batch_state["reserved"] = reserved
     if not batch_state["documents"]:
         return _export_summary(
             len(job_states),
@@ -3032,9 +3073,21 @@ def _advance_loaded_meili_export(export_context, job_states):
     )
 
 
-@measured_export
 def task_export_to_dbs():
-    """Advance durable Meilisearch-first export state by at most one batch."""
+    """Only one controller process may reserve, submit or finalize a batch."""
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(
+                file_lock(state_directory() / "export.lock", blocking=False)
+            )
+        except BlockingIOError:
+            return dict(_export_summary(0), export_worker_busy=True)
+        return _run_export_tick()
+
+
+@measured_export
+def _run_export_tick():
+    """Advance one Meilisearch submission and one confirmed group at most."""
     export_context = _build_export_context()
     with stage("sql_queue_count"):
         json_files_pending = (

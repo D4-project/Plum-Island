@@ -317,3 +317,31 @@ bootstraps historical coverage in a separate generation and supervises the child
 process. Verify capacity and COPY support, retire legacy writers, and retain
 sources/history for recovery. The GUI now displays progress without reindex
 buttons. Validate latency and ingestion lag on representative staging data.
+
+## Overlapping report exports
+
+Stop the controller, run `./updisland.sh` and restart Plum. SQLite migration
+38 adds one nullable integer to `jobs`. For an existing MySQL installation,
+apply the equivalent schema change before starting the new code.
+
+```sql
+ALTER TABLE jobs ADD COLUMN meili_submission_start INTEGER NULL;
+```
+
+Existing jobs resume from their recorded Meilisearch task and offset. Each new
+batch reserves its exact per-report slices in SQL before submission. A task
+with a lost acknowledgement can be replayed as identical document upserts.
+After Meilisearch confirms a batch, the controller can submit one successor
+while Kvrocks writes the confirmed reports. A report spanning multiple batches
+becomes searchable in Kvrocks once Meilisearch confirms its final slice.
+Raw report retention and the active retag checkpoint follow their usual lifecycle.
+
+Before reverting to a controller that predates migration 38, let the new
+exporter finish its reservations and outstanding tasks. With the scheduler
+stopped, the following count must be zero for a drained pipeline.
+
+```sql
+SELECT COUNT(*) FROM jobs
+WHERE exported = 0 AND
+      (meili_task_uid IS NOT NULL OR meili_submission_start IS NOT NULL);
+```

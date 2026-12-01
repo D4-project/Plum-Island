@@ -28,6 +28,12 @@ The response includes:
   and structural validation. After Meilisearch confirms the job, `read_parse`
   covers the archive read, split and filter. The `kvrocks_ingest` timer then
   includes evaluation of the current detection rules and the index write.
+- A tick can submit the next Meilisearch batch while finalizing the previous
+  one in Kvrocks. In that tick, `meili_submitted_task_uid` identifies the new
+  batch and `kvrocks_task_uid` identifies the confirmed batch being finalized.
+  Compare the server timestamps with `kvrocks_ingest` to measure overlap.
+  Their durations can cover the same wall time. Use completed documents
+  between consecutive Meilisearch submission starts for end-to-end throughput.
 - During managed Kvrocks ingestion, `kvrocks_write_mode` is `bulk` or
   `interactive`. `kvrocks_last_batch_size` is the number of documents in the
   last completed write. `kvrocks_bulk_documents` and
@@ -65,7 +71,7 @@ Plum/Kvrocks/SQL completion. `task_not_found` after a migration may mean task
 history was not retained, rather than a lost document.
 
 After deploying, restart Plum so FAB registers the API and its permission.
-No SQL migration is required.
+The pipelined exporter uses [SQL migration 38](migration-v0.2610.0-to-main.md#overlapping-report-exports).
 
 Export timing is written atomically to `.export-progress.json` in `LOG_DIR`,
 independently of SQL and Kvrocks. It changes at stage boundaries, when the
