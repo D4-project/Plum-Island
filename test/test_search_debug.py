@@ -17,6 +17,33 @@ from search_debug import SearchDiagnostics  # pylint: disable=wrong-import-posit
 class SearchDebugClientTest(unittest.TestCase):
     """Preserve lazy SCAN and pipeline execution/reset semantics."""
 
+    def test_gui_timing_logs_only_successful_first_pages(self):
+        """Report duration alone, excluding errors and continuation requests."""
+        from app import views  # pylint: disable=import-outside-toplevel
+
+        view = Mock()
+        view._create_search_session.return_value = "test-session"
+        view._get_search_session.return_value = {}
+        view._get_owned_search_session.return_value = {"query": "private"}
+        cases = [
+            ("q=private", True),
+            ("q=private&cursor_ts=42", True),
+            ("search_id=test-session", True),
+            ("q=private", False),
+        ]
+        with patch.object(views.logger, "debug") as logged, patch.object(
+            views, "restore_reader_generation"
+        ):
+            for params, success in cases:
+                view.execute_search_page.return_value = {"status": success}
+                with views.app.test_request_context("/kvsearchview/query?" + params):
+                    response = views.KVSearchView.query.__wrapped__(view)
+                    self.assertIs(response.get_json()["status"], success)
+        logged.assert_called_once()
+        message, duration = logged.call_args.args
+        self.assertEqual(message, "GUI search first page: response_ms=%.1f")
+        self.assertGreaterEqual(duration, 0)
+
     @unittest.skipUnless(
         shutil.which("node"), "Node.js required for template-script checks"
     )

@@ -24,7 +24,7 @@ from app.utils.scan_stats import (
     report_counts,
     sample_ingestion_queue,
 )
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateTable
@@ -40,6 +40,37 @@ def record_completed_job(session, job, report, now, ports_targeted=None):
 
 class ScanStatsTest(unittest.TestCase):
     """Regression checks for scan stats test."""
+
+    def test_receipt_indexes_match_migrated_and_new_databases(self):
+        """Both lookup directions use covering indexes and preserve duplicate links."""
+        expected = {
+            "idx_jobs_targets_job_target": ["job_id", "target_id"],
+            "idx_jobs_targets_target_job": ["target_id", "job_id"],
+        }
+        fresh = inspect(self.engine).get_indexes("jobs_targets_assoc")
+        self.assertEqual({i["name"]: i["column_names"] for i in fresh}, expected)
+        directory = Path(__file__).resolve().parents[1] / "webapp/sql_upd"
+        migrate = runpy.run_path(str(next(directory.glob("39_*.py"))))["migrate"]
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute(
+            "CREATE TABLE jobs_targets_assoc (job_id INTEGER, target_id INTEGER)"
+        )
+        connection.executemany(
+            "INSERT INTO jobs_targets_assoc VALUES (?, ?)", [(4, 7), (4, 7)]
+        )
+        migrate(connection)
+        migrate(connection)
+        for name, (lookup, result) in expected.items():
+            query = f"SELECT {result} FROM jobs_targets_assoc WHERE {lookup}=?"
+            plan = connection.execute("EXPLAIN QUERY PLAN " + query, (4,)).fetchall()
+            self.assertTrue(
+                any(f"COVERING INDEX {name}" in row[-1] for row in plan), plan
+            )
+        self.assertEqual(
+            connection.execute("SELECT * FROM jobs_targets_assoc").fetchall(),
+            [(4, 7), (4, 7)],
+        )
 
     def test_empty_report_migration_preserves_existing_jobs(self):
         """Existing jobs remain unmarked after a replayable SQLite migration."""

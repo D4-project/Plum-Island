@@ -207,6 +207,8 @@ assoc_jobs_targets = Table(
     Model.metadata,
     Column("job_id", Integer, ForeignKey("jobs.id")),
     Column("target_id", Integer, ForeignKey("targets.id")),
+    Index("idx_jobs_targets_job_target", "job_id", "target_id"),
+    Index("idx_jobs_targets_target_job", "target_id", "job_id"),
 )
 
 

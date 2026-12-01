@@ -345,3 +345,25 @@ SELECT COUNT(*) FROM jobs
 WHERE exported = 0 AND
       (meili_task_uid IS NOT NULL OR meili_submission_start IS NOT NULL);
 ```
+
+## Report-to-target lookup indexes
+
+Stop Plum, run `./updisland.sh`, then restart Plum. SQLite migration 39 builds
+two non-unique indexes on `jobs_targets_assoc`. Receipt of a completed report
+looks up targets by job and other jobs by target while holding the SQLite
+writer lock. Building the indexes takes time and disk space proportional to
+the number of stored job-to-target links. Existing links and reports are preserved.
+
+On MySQL, check `SHOW INDEX FROM jobs_targets_assoc` and create each missing
+index if its leading column pair is not already covered in that order.
+
+```sql
+CREATE INDEX idx_jobs_targets_job_target ON jobs_targets_assoc (job_id, target_id);
+CREATE INDEX idx_jobs_targets_target_job ON jobs_targets_assoc (target_id, job_id);
+```
+
+In DEBUG logs, the existing `sndjob debug: commit` entry includes
+`claim_sql_ms`, the time spent executing the conditional job update, including
+any lock wait. `after_claim_to_commit_ms` measures the time from the successful
+update's return through the commit. Compare these durations on reports with
+similar target counts.

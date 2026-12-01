@@ -82,3 +82,9 @@ PID, timestamps and logs before concluding that it is still running. Multiple
 hosts need a shared log directory to observe this local scheduler snapshot.
 Telemetry write errors do not stop ingestion. Each completed/failed tick also
 emits one INFO `Export timing` summary with document counts for both write modes.
+
+With DEBUG logging enabled, `GUI search first page: response_ms=` records the
+server time for each successful first-page request through the search GUI,
+including response serialization. The log contains only the duration. Use these
+entries in Plum Logs to measure the p95 for actual GUI traffic. HTTP transport,
+browser rendering, pagination and Discovery API requests are outside its scope.

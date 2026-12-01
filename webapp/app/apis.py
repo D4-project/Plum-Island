@@ -1211,10 +1211,12 @@ class Api(BaseApi):
             )
         open_ports, document_count = report_counts(result_data)
         job_id = job_bot.id
+        job_uid = job_bot.uid
         try:
             # Prepare the bytes before taking the SQL writer lock. Only the
             # submission that claims the job can publish the final filename.
             with _stage_scan_report(report_path, result_data) as staged_path:
+                claim_started = time.perf_counter()
                 if not claim_completed_job(db.session, job_bot, now, document_count):
                     db.session.rollback()
                     completed = (
@@ -1223,6 +1225,7 @@ class Api(BaseApi):
                     if completed:
                         return self.response(200, message="ready")
                     return self.response(409, message="job is no longer active")
+                claimed_at = time.perf_counter()
                 if staged_path is not None:
                     os.replace(staged_path, report_path)
         except OSError:
@@ -1336,11 +1339,15 @@ class Api(BaseApi):
         )
         commit_started = time.perf_counter()
         db.session.commit()
+        committed_at = time.perf_counter()
         logger.debug(
-            "sndjob debug: commit for job %s completed in %.2fs (total_request=%.2fs)",
-            job_bot.uid,
-            time.perf_counter() - commit_started,
-            time.perf_counter() - request_started,
+            "sndjob debug: commit for job %s completed in %.2fs (total_request=%.2fs) "
+            "claim_sql_ms=%.1f after_claim_to_commit_ms=%.1f",
+            job_uid,
+            committed_at - commit_started,
+            committed_at - request_started,
+            (claimed_at - claim_started) * 1000,
+            (committed_at - claimed_at) * 1000,
         )
         scan_results_received = (
             len(result_data)
@@ -1349,7 +1356,7 @@ class Api(BaseApi):
         )
         logger.info(
             "Scanner result received: job=%s json_files=%s scan_results=%s",
-            job_bot.uid,
+            job_uid,
             int(not report_empty),
             scan_results_received,
         )

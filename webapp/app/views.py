@@ -2245,6 +2245,10 @@ class KVSearchView(BaseView):
         """
         query = request.args.get("q", "")
         search_id = request.args.get("search_id", "").strip()
+        cursor_ts = request.args.get("cursor_ts")
+        first_page_started = (
+            time.perf_counter() if not search_id and not cursor_ts else None
+        )
         try:
             limit = min(max(int(request.args.get("limit", 100)), 1), 500)
         except (TypeError, ValueError):
@@ -2287,7 +2291,7 @@ class KVSearchView(BaseView):
             query,
             from_ts,
             to_ts,
-            cursor_ts=request.args.get("cursor_ts"),
+            cursor_ts=cursor_ts,
             seen_ips=seen_ips,
             limit=limit,
             window_days=request.args.get("window_days"),
@@ -2311,7 +2315,13 @@ class KVSearchView(BaseView):
             ]
             self._touch_search_session(search_id, seen_ips=updated_seen_ips)
         results["search_id"] = search_id
-        return jsonify(results)
+        response = jsonify(results)
+        if first_page_started is not None:
+            logger.debug(
+                "GUI search first page: response_ms=%.1f",
+                (time.perf_counter() - first_page_started) * 1000,
+            )
+        return response
 
     @expose("/tag_suggest")
     @has_access
