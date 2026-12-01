@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 import requests
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from flask_wtf.csrf import generate_csrf
 from werkzeug.exceptions import HTTPException
@@ -28,8 +28,9 @@ from app.models import (
     ScanProfiles,
     ScanProfileCycles,
     TargetScanStates,
+    assoc_jobs_targets,
 )
-from app.apis import PublicTargetsApi, TargetsApi, Api
+from app.apis import PublicTargetsApi, TargetsApi, Api, _sync_completed_job_targets
 from app.utils import ip2asn, network_enrichment as enrichment
 from app.views import TargetsView
 
@@ -574,6 +575,97 @@ class NetworkPersistenceTest(unittest.TestCase):
             self.assertFalse(state.working)
             self.assertEqual(cycle.status, "finished")
             self.assertEqual(cycle.completed_target_count, 1)
+
+    def test_receipt_sync_reads_target_states_in_bulk(self):
+        """A full report can share targets with queued jobs and multiple profiles."""
+        previous = NOW - timedelta(days=1)
+        with self.factory() as session:
+            profile = ScanProfiles(name="receipt")
+            other = ScanProfiles(name="other")
+            targets = [
+                Targets(value=f"host{i}.example", working=True, last_scan=previous)
+                for i in range(256)
+            ]
+            job = Jobs(
+                uid="receipt", job="fixture", scanprofile=profile, targets=targets
+            )
+            # First target has another queued job for this profile. The second
+            # has both a finished job here and an unfinished job for another profile.
+            session.add_all(
+                [
+                    job,
+                    Jobs(
+                        uid="queued",
+                        job="fixture",
+                        scanprofile=profile,
+                        targets=targets[:1],
+                    ),
+                    Jobs(
+                        uid="finished",
+                        job="fixture",
+                        scanprofile=profile,
+                        finished=True,
+                        targets=targets[1:2],
+                    ),
+                    Jobs(
+                        uid="other",
+                        job="fixture",
+                        scanprofile=other,
+                        targets=targets[1:2],
+                    ),
+                ]
+            )
+            for target in targets[:2]:
+                session.add(
+                    TargetScanStates(
+                        target=target,
+                        scanprofile=profile,
+                        working=True,
+                        last_scan=previous,
+                    )
+                )
+            session.add(
+                TargetScanStates(target=targets[1], scanprofile=other, working=True)
+            )
+            session.flush()
+            session.execute(
+                assoc_jobs_targets.insert().values(
+                    job_id=job.id, target_id=targets[1].id
+                )
+            )
+            session.commit()
+        with self.factory() as session:
+            job = session.query(Jobs).filter_by(uid="receipt").one()
+            reads = []
+
+            def count_reads(_conn, _cursor, statement, _params, _ctx, _many):
+                if statement.startswith("SELECT"):
+                    reads.append(statement)
+
+            event.listen(self.engine, "before_cursor_execute", count_reads)
+            try:
+                _sync_completed_job_targets(session, job)
+            finally:
+                event.remove(self.engine, "before_cursor_execute", count_reads)
+            self.assertEqual(len(reads), 2)
+            session.commit()
+
+            queued, shared, no_state = (
+                session.query(Targets).order_by(Targets.id).limit(3)
+            )
+            self.assertTrue(queued.working)
+            self.assertTrue(queued.scan_states[0].working)
+            self.assertEqual(queued.last_scan, previous)
+            self.assertIsNone(queued.last_previous_scan)
+            states = {s.scanprofile_id: s for s in shared.scan_states}
+            self.assertFalse(states[job.scanprofile_id].working)
+            self.assertEqual(states[job.scanprofile_id].last_scan, shared.last_scan)
+            self.assertEqual(states[job.scanprofile_id].last_previous_scan, previous)
+            self.assertEqual(shared.last_previous_scan, previous)
+            self.assertTrue(shared.working)
+            self.assertFalse(no_state.working)
+            self.assertEqual(no_state.last_previous_scan, previous)
+            self.assertEqual(no_state.scan_states, [])
 
 
 class NetworkRefreshAccessTest(unittest.TestCase):

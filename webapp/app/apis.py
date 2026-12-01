@@ -29,8 +29,9 @@ from flask_appbuilder.api import API_RESULT_RES_KEY, BaseApi, expose, safe, prot
 from flask_appbuilder.filemanager import FileManager
 from flask import request
 
-from sqlalchemy import and_, func, distinct, false, or_
+from sqlalchemy import and_, func, false, or_, select
 from sqlalchemy.exc import IntegrityError, NoResultFound
+from sqlalchemy.orm import selectinload
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import check_password_hash
 from marshmallow import EXCLUDE, Schema, fields, validate, validates, ValidationError
@@ -50,7 +51,6 @@ from .models import (
     FilteredScanTargets,
     ScanProfiles,
     ScanProfileCycles,
-    TargetScanStates,
     assoc_jobs_targets,
 )
 from . import appbuilder, db
@@ -353,6 +353,43 @@ def _stage_scan_report(path, report):
                 os.unlink(staged_path)
             except FileNotFoundError:
                 pass  # Published with os.replace().
+
+
+def _sync_completed_job_targets(session, job):
+    """Update target and profile history within the successful receipt transaction."""
+    links = assoc_jobs_targets.c
+    target_ids = select(links.target_id).where(links.job_id == job.id)
+    other_job_pending = (
+        session.query(Jobs.id)
+        .join(assoc_jobs_targets, links.job_id == Jobs.id)
+        .filter(
+            links.target_id == Targets.id,
+            Jobs.id != job.id,
+            Jobs.finished.is_(False),
+            Jobs.scanprofile_id == job.scanprofile_id,
+        )
+        .exists()
+    )
+    targets = (
+        session.query(Targets, other_job_pending)
+        .filter(Targets.id.in_(target_ids))
+        .options(selectinload(Targets.scan_states))
+        .all()
+    )
+    logger.debug("sndjob debug: syncing %s targets for job %s", len(targets), job.uid)
+    for target, pending in targets:
+        request_network_refresh(target)
+        if not pending:
+            completed_at = utcnow_naive()
+            target.last_previous_scan = ensure_utc_naive(target.last_scan)
+            target.last_scan = completed_at
+            for state in target.scan_states:
+                if state.scanprofile_id == job.scanprofile_id:
+                    state.working = False
+                    state.last_previous_scan = ensure_utc_naive(state.last_scan)
+                    state.last_scan = completed_at
+                    break
+        target.working = any(state.working for state in target.scan_states)
 
 
 def _get_bot_by_uid(bot_uid):
@@ -1260,59 +1297,9 @@ class Api(BaseApi):
         submitting_bot.last_seen = now
 
         logger.debug("job_bot: %s", job_bot)
-        # Check if we release the Target as Ready for a new Turn
-        # Tell the JOB that we finished
-
         sync_started = time.perf_counter()
         with db.session.no_autoflush:
-            logger.debug(
-                "sndjob debug: syncing %s targets for job %s",
-                len(job_bot.targets),
-                job_bot.uid,
-            )
-            for target in job_bot.targets:
-                request_network_refresh(target)
-                logger.debug("target_id candidate to clean: %s", target.id)
-                logger.debug("target_id candidate last scan %s", target.last_scan)
-                previous_scan = ensure_utc_naive(target.last_scan)
-                # Alias for association table
-                assoc = assoc_jobs_targets.alias()
-
-                # requete SQLAlchemy
-                count_query = (
-                    db.session.query(func.count(distinct(Jobs.id)))
-                    .select_from(assoc)
-                    .join(Jobs, assoc.c.job_id == Jobs.id, isouter=True)
-                    .filter(
-                        assoc.c.target_id == target.id,
-                        Jobs.id != job_bot.id,
-                        Jobs.finished == False,
-                        Jobs.scanprofile_id == job_bot.scanprofile_id,
-                    )
-                )
-
-                scan_state = (
-                    db.session.query(TargetScanStates)
-                    .filter(
-                        TargetScanStates.target_id == target.id,
-                        TargetScanStates.scanprofile_id == job_bot.scanprofile_id,
-                    )
-                    .one_or_none()
-                )
-
-                if count_query.scalar() == 0:
-                    completion_time = utcnow_naive()
-                    if scan_state is not None:
-                        scan_state.working = False
-                        scan_state.last_previous_scan = ensure_utc_naive(
-                            scan_state.last_scan
-                        )
-                        scan_state.last_scan = completion_time
-                    target.last_previous_scan = previous_scan
-                    target.last_scan = completion_time
-
-                target.working = any(state.working for state in target.scan_states)
-                db.session.merge(target)  # ensure attached
+            _sync_completed_job_targets(db.session, job_bot)
         logger.debug(
             "sndjob debug: target sync for job %s completed in %.2fs",
             job_bot.uid,
