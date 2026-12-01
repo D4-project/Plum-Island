@@ -58,6 +58,7 @@ from .utils.kvrocks import KVrocksIndexer
 from .utils.index_activity import prioritized_read as pinned_read, prioritized_ingestion
 from .utils.index_reconciliation import ingest_indexer_sources
 from .utils.index_supervisor import IndexSupervisor
+from .utils.export_telemetry import measured, measured_export, stage, progress
 from .utils.result_parser import parse_json, prepare_kvrocks_document
 from .utils.reports import (
     build_report_markdown,
@@ -2624,6 +2625,7 @@ def _export_job_state(job_data):
     }
 
 
+@measured("read_parse")
 def _load_job_export_documents(export_context, job_uid, counters=None):
     """Load one immutable job result and build matching Meili/Kvrocks docs."""
     filepath = os.path.join(
@@ -2675,6 +2677,7 @@ def _reset_meili_export_state(job_state):
     job_state["total"] = None
 
 
+@measured("sql_persist")
 def _persist_meili_export_states(job_states):
     """Persist external Meilisearch state before scheduler yields control."""
     for job_state in job_states:
@@ -2694,7 +2697,9 @@ def _finalize_ready_export_jobs(job_states, export_context):
     """Write Kvrocks only for jobs whose complete Meili input has succeeded."""
     documents_exported = 0
     jobs_exported = 0
+    progress(jobs_in_group=len(job_states))
     for job_state in job_states:
+        progress(job_id=job_state["id"])
         job_state["task_uid"] = None
         total = job_state["total"]
         if total is None or job_state["submitted"] < total:
@@ -2710,17 +2715,19 @@ def _finalize_ready_export_jobs(job_states, export_context):
                 f"submission: expected {total}, found {len(meili_documents)}"
             )
         for offset in range(0, len(kvrocks_documents), MEILI_EXPORT_BATCH_SIZE):
-            managed = ingest_indexer_sources(
-                export_context.kvrocks_idx,
-                meili_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE],
-                live_snapshot=export_context.live_rule_snapshot,
-            )
-            if not managed:
-                export_context.kvrocks_idx.add_documents_batch(
-                    kvrocks_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE]
+            with stage("kvrocks_ingest", job_id=job_state["id"], document_offset=offset):
+                managed = ingest_indexer_sources(
+                    export_context.kvrocks_idx,
+                    meili_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE],
+                    live_snapshot=export_context.live_rule_snapshot,
                 )
+                if not managed:
+                    export_context.kvrocks_idx.add_documents_batch(
+                        kvrocks_documents[offset : offset + MEILI_EXPORT_BATCH_SIZE]
+                    )
         documents_exported += len(kvrocks_documents)
         jobs_exported += 1
+        progress(jobs_completed=jobs_exported, documents_completed=documents_exported)
         job_state["exported"] = True
         _reset_meili_export_state(job_state)
     return documents_exported, jobs_exported
@@ -2732,7 +2739,8 @@ def _process_persisted_meili_task(
     job_states,
 ):
     """Check one task once; never resubmit or write Kvrocks while pending."""
-    completed_task = export_context.meili_idx.get_task(task_uid)
+    with stage("meili_task_check", task_uid=task_uid):
+        completed_task = export_context.meili_idx.get_task(task_uid)
     task_status = str(getattr(completed_task, "status", "")).lower()
     if task_status in ("enqueued", "processing"):
         return {
@@ -2761,6 +2769,7 @@ def _process_persisted_meili_task(
     }
 
 
+@measured("sql_load_jobs")
 def _load_export_job_states(task_uid=None):
     """Load eligible job state, optionally restricted to one Meili task."""
     query = db.session.query(
@@ -2817,6 +2826,7 @@ def _export_summary(
     return summary
 
 
+@measured("sql_load_rules")
 def _build_export_context():
     """Load immutable config and parser state for one export transition."""
     meili_idx = db.app.config.get("MEILI_IDX")
@@ -2841,6 +2851,7 @@ def _build_export_context():
     )
 
 
+@measured("sql_pending_tasks")
 def _load_pending_meili_task_uids():
     """Return durable unfinished task UIDs and release SQLite read state."""
     task_uids = [
@@ -2953,9 +2964,11 @@ def _prepare_meili_export_batch(export_context, job_states):
 
 def _submit_meili_export_batch(export_context, jobs_scanned, batch_state):
     """Submit and persist one batch, then yield until the next scheduler tick."""
-    task_uid = _get_meili_task_uid(
-        export_context.meili_idx.add_documents(batch_state["documents"])
-    )
+    with stage("meili_submit"):
+        task_uid = _get_meili_task_uid(
+            export_context.meili_idx.add_documents(batch_state["documents"])
+        )
+    progress(task_uid=task_uid)
     for job_state in batch_state["jobs"]:
         job_state["task_uid"] = task_uid
     _persist_meili_export_states(batch_state["jobs"])
@@ -3006,19 +3019,21 @@ def _advance_loaded_meili_export(export_context, job_states):
     )
 
 
+@measured_export
 def task_export_to_dbs():
     """Advance durable Meilisearch-first export state by at most one batch."""
     export_context = _build_export_context()
-    json_files_pending = (
-        db.session.query(func.count(Jobs.id))
-        .filter(
-            Jobs.active == False,
-            Jobs.finished == True,
-            Jobs.exported == False,
+    with stage("sql_queue_count"):
+        json_files_pending = (
+            db.session.query(func.count(Jobs.id))
+            .filter(
+                Jobs.active == False,
+                Jobs.finished == True,
+                Jobs.exported == False,
+            )
+            .scalar()
+            or 0
         )
-        .scalar()
-        or 0
-    )
     pending_task_uids = _load_pending_meili_task_uids()
 
     try:

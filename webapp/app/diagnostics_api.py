@@ -18,6 +18,7 @@ from .logs_view import _list_logs, _open_descriptor, _read_log_page
 from .utils.kvrocks import KVrocksIndexer
 from .utils.index_reconciliation import reconciliation_status
 from .utils.index_activity import pacing_status
+from .utils.export_telemetry import read_progress
 
 SLOT = threading.BoundedSemaphore(1)
 
@@ -232,6 +233,7 @@ class DiagnosticsApi(BaseApi):
                 )
 
             probe("ingestion", ingestion)
+            probe("export_progress", read_progress)
             config = current_app.config
             endpoint = urlsplit(config["MEILI_DATABASE_URI"])
             result["meili_endpoint"] = {

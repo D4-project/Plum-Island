@@ -19,6 +19,11 @@ The response includes:
 - Latest persisted ingestion sample, its timestamp and unknown-count reports;
   at most ten pending job references and their Meilisearch task IDs.
 - Reconciliation progress and pacing, including heartbeat and missing sources.
+- `export_progress`: current export stage, job/task ID, elapsed stage age,
+  completed job/document counts and cumulative timings for reading/parsing,
+  Kvrocks ingestion (including rule evaluation and lock waits), SQL reads/writes,
+  and Meilisearch submission/status checks. Counts describe work performed in
+  this tick, not SQL commits. `sql_persist` includes the commit.
 - Scheduler start/finish events, overlap skips and misfires extracted from the
   latest log's last 256 KiB. SQLite lock mentions are counted in that excerpt;
   repeated traceback mentions are not distinct failures.
@@ -47,3 +52,12 @@ history was not retained, rather than a lost document.
 
 After deploying, restart Plum so FAB registers the API and its permission.
 No SQL migration is required.
+
+Export timing is written atomically to `.export-progress.json` in `LOG_DIR`,
+independently of SQL and Kvrocks. It changes at stage boundaries, not per
+document. A long stage therefore has an old `updated_at`; `stage_age_seconds`
+continues growing when read. A crashed worker may leave `active=true`: inspect
+PID, timestamps and logs before concluding that it is still running. Multiple
+hosts need a shared log directory to observe this local scheduler snapshot.
+Telemetry write errors do not stop ingestion. Each completed/failed tick also
+emits one INFO `Export timing` summary without raw reports or credentials.
