@@ -281,6 +281,31 @@ class RulePlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cyclic"):
             RulePlan(state)
 
+    def test_header_requirements_are_checked_once_per_frozen_plan(self):
+        """Subsequent captures check the profile without traversing rule criteria."""
+        rules = [("a", "http_headval:x-server.lk:plum", ["product:plum"])]
+        for headers in ({}, {"x-server": False}):
+            with self.subTest(headers=headers), self.assertRaisesRegex(
+                ValueError, "Required HTTP headers"
+            ):
+                RulePlan(snapshot(rules, headers))
+        with self.assertRaisesRegex(ValueError, "Ambiguous HTTP header"):
+            RulePlan(snapshot([("a", "http_header.bg:x-", ["product:plum"])]))
+
+        state = snapshot(rules, {"x-server": True})
+        plan = RulePlan(state)
+        coverage = coverage_profile(state)
+        with patch(
+            "app.utils.tag_reconciliation.analyze_header_dependencies",
+            side_effect=AssertionError("repeated per-capture header analysis"),
+        ):
+            self.assertTrue(plan.covered(coverage))
+            self.assertTrue(plan.covered(dict(coverage, rule_revision="older")))
+            self.assertFalse(plan.covered(dict(coverage, code="older")))
+            other = deepcopy(coverage)
+            other["parser"]["TLDADD"].append("different")
+            self.assertFalse(plan.covered(other))
+
     def test_snapshot_ignores_rule_order_and_cosmetic_metadata(self):
         """Snapshot ignores rule order and cosmetic metadata."""
         rules = [("a", "port:443", ["proto:https"]), ("b", "port:22", ["proto:ssh"])]

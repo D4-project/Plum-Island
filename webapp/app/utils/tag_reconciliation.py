@@ -125,10 +125,7 @@ class RulePlan:
         self.nse_body_rules = {
             rule_id for rule_id, rule in self.rules.items() if rule["uses_nse_body"]
         }
-        if not self.covered({"code": snapshot["code"], "parser": snapshot["parser"]}):
-            raise ValueError(
-                "Required HTTP headers are not enabled in the frozen collection configuration"
-            )
+        self._validate_header_collection()
 
     def _find_changed(self, previous):
         """Invalidate changed producers and their transitive dependents."""
@@ -173,17 +170,9 @@ class RulePlan:
         visiting.remove(rule_id)
         self.order.append(rule_id)
 
-    def covered(self, coverage):
-        """A missing value is meaningful only under a compatible coverage profile."""
-        if not coverage or coverage.get("code") != self.snapshot["code"]:
-            return False
-        previous = coverage["parser"]
-        current = self.snapshot["parser"]
-        if previous.get("TLDADD") != current.get("TLDADD"):
-            return False
-        headers = previous.get("HTTP_HEADER_COLLECTION", {})
-        if headers != current.get("HTTP_HEADER_COLLECTION", {}):
-            return False
+    def _validate_header_collection(self):
+        """Check each rule's HTTP requirements once against the frozen parser."""
+        headers = self.snapshot["parser"].get("HTTP_HEADER_COLLECTION", {})
         for rule in self.rules.values():
             needed = analyze_header_dependencies(rule["criteria_groups"])
             if needed["ambiguous"]:
@@ -193,8 +182,19 @@ class RulePlan:
                 )
             for name, needs_value in needed["exact"].items():
                 if name not in headers or (needs_value and not headers[name]):
-                    return False
-        return True
+                    raise ValueError(
+                        "Required HTTP headers are not enabled in the frozen collection configuration"
+                    )
+
+    def covered(self, coverage):
+        """Reuse capture fields only when their parser matches the validated plan."""
+        if not coverage or coverage.get("code") != self.snapshot["code"]:
+            return False
+        previous = coverage["parser"]
+        current = self.snapshot["parser"]
+        return previous.get("TLDADD") == current.get("TLDADD") and previous.get(
+            "HTTP_HEADER_COLLECTION", {}
+        ) == current.get("HTTP_HEADER_COLLECTION", {})
 
     def needs_nse_source(self, previous=None, force=False):
         """Read raw NSE text only when a text-dependent rule will be evaluated."""

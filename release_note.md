@@ -1,5 +1,9 @@
 # Unreleased
 
+- Validate HTTP header requirements once per historical retag plan. Compatible
+  captures reuse that validation. Checkpoints from the trimmed-value release
+  retain their revision when resuming.
+
 - Trim surrounding whitespace consistently during tagging, Kvrocks indexing and
   historical retagging. Report padded values in the rule editor and YAML importer.
   The CyberPanel rule now uses `http_title:"login - cyberpanel"`.

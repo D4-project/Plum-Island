@@ -241,7 +241,10 @@ Shared tags survive removal of one producer. Explicit tag
 dependencies are evaluated in dependency order; cycles are rejected.
 
 Coverage records reference the parser and HTTP collection profile actually used
-for each capture. Unknown legacy coverage and missing required fields trigger
+for each capture. The worker validates the HTTP requirements of all rules when
+it builds the frozen plan. For each historical capture it then compares the
+stored code revision, additional TLDs and header collection with that plan.
+Unknown legacy coverage and missing required fields trigger
 Meilisearch reparsing. Known absence differs from a field never indexed.
 Non-exact HTTP header dependencies require explicit supported collection/rules;
 they are reported instead of being treated as negative matches. Missing source

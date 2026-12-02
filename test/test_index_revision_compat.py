@@ -20,6 +20,14 @@ COPY_FIX_BUILD = (
 class StorageRevisionTest(unittest.TestCase):
     """A storage fix must neither invalidate frozen inputs nor hide new code."""
 
+    def test_header_validation_change_preserves_trimmed_value_checkpoints(self):
+        """A job created by e76d605 retains its revision across this optimization."""
+        self.assertEqual(
+            code_revision(),
+            "2a5fc881e0be523ffb82ed06cc3cbf77c0b558b8ee2489661b8e2b96a95b92dc"
+            "5dcbe34eb545ae3439a68918375d1ee2bdf21243f8e45fa0f16eff35b566c7b8",
+        )
+
     def test_batched_writer_keeps_deployed_reverse_read_revision(self):
         """A frozen job from the deployed reader resumes after the writer update."""
         deployed = (
