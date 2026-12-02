@@ -2,7 +2,12 @@
 
 import unittest
 
-from app.utils.tagrules import normalize_tags, parse_tag_rule_yaml, parse_tags_text
+from app.utils.tagrules import (
+    normalize_tag_rule_fields,
+    normalize_tags,
+    parse_tag_rule_yaml,
+    parse_tags_text,
+)
 from plum_antibodies import TagValidationError, validate_tag
 
 
@@ -28,6 +33,36 @@ class TagSyntaxTests(unittest.TestCase):
     def test_matching_rules_can_share_a_tag(self):
         """Collapse duplicate tags contributed by different matched rules."""
         self.assertEqual(normalize_tags(["proto:ssh", "PROTO:SSH"]), ["proto:ssh"])
+
+    def test_yaml_import_and_editor_reject_padding_in_rule_operands(self):
+        """Reject ignored whitespace before saving, including in grouped predicates."""
+        for query in (
+            'port:443 AND (banner:x OR http_title:" Login - CyberPanel ")',
+            'http_headval:server.bg:" Apache"',
+            'nse.body:rdp.lk:"target: demo\t"',
+        ):
+            with self.subTest(query=query):
+                document = (
+                    "name: example\nuuid: 9fc4762c-406d-4765-9c72-1353ae8579ae\n"
+                    f"description: Example\nquery: '{query}'\ntags: [type:service]\n"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "leading or trailing whitespace"
+                ):
+                    normalize_tag_rule_fields("Example", query, ["type:service"])
+                with self.assertRaisesRegex(
+                    ValueError, "leading or trailing whitespace"
+                ):
+                    parse_tag_rule_yaml(document)
+                self.assertEqual(
+                    parse_tag_rule_yaml(document, validate_operands=False)["uuid"],
+                    "9fc4762c-406d-4765-9c72-1353ae8579ae",
+                )
+        clean = 'http_title:"login - cyberpanel" OR nse.body.lk:"target:  demo"'
+        self.assertEqual(
+            normalize_tag_rule_fields("Example", clean, ["type:service"])["query"],
+            clean,
+        )
 
     def test_library_reports_the_same_invalid_syntax(self):
         """Expose the canonical validation behavior to consumers."""

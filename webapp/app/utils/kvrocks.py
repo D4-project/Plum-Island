@@ -6,9 +6,11 @@ It contains all the logic to find something.
 """
 
 try:
+    from .mutils import normalized_field_values
     from .timeutils import utcnow_iso
     from .index_generations import GenerationClient, READER_SCOPE
 except ImportError:
+    from mutils import normalized_field_values
     from timeutils import utcnow_iso
     from index_generations import GenerationClient, READER_SCOPE
 from datetime import datetime, timezone
@@ -376,14 +378,9 @@ class KVrocksIndexer:
                         if previous_value:
                             pipe.srem(f"{field}:{previous_value}", uid)
                     pipe.delete(f"{field}s:{uid}")
-                    # print(f"{field} - {values} - {uid}")
-                    # We have still NONE in table
-                    for v in values:
-                        if v:
-                            v = v.lower()
-                            # print(f"{field} - {v} - {uid}")
-                            pipe.sadd(f"{field}:{v}", uid)
-                            pipe.sadd(f"{field}s:{uid}", v)
+                    for value in normalized_field_values(values):
+                        pipe.sadd(f"{field}:{value}", uid)
+                        pipe.sadd(f"{field}s:{uid}", value)
             if include_tags:
                 self._queue_tag_catalogue(pipe, batch)
             pipe.execute()
@@ -410,14 +407,7 @@ class KVrocksIndexer:
                 if not isinstance(raw_values, list):
                     raw_values = [raw_values]
 
-                values = []
-                seen = set()
-                for value in raw_values:
-                    candidate = str(value).strip().lower()
-                    if not candidate or candidate in seen:
-                        continue
-                    seen.add(candidate)
-                    values.append(candidate)
+                values = list(dict.fromkeys(normalized_field_values(raw_values)))
 
                 normalized_batch.append({"uid": uid, field: values})
                 if field == "engine":
@@ -439,9 +429,8 @@ class KVrocksIndexer:
                 if field == "engine" and not doc[field] and not previous_values:
                     continue
                 for value in previous_values or []:
-                    candidate = str(value).strip().lower()
-                    if candidate:
-                        pipe.srem(f"{field}:{candidate}", uid)
+                    if value:
+                        pipe.srem(f"{field}:{value}", uid)
 
                 pipe.delete(f"{field}s:{uid}")
                 for value in doc[field]:

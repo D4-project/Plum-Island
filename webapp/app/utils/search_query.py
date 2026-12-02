@@ -17,7 +17,8 @@ def parse_nse_body_term(term):
             raise ValueError("Invalid NSE script name")
     if modifier not in {"", "lk", "like", "bg", "begin"}:
         raise ValueError("Invalid nse.body modifier")
-    if not value.strip():
+    value = value.strip()
+    if not value:
         raise ValueError("Missing nse.body text")
     field = f"nse_body.{modifier}" if modifier else "nse_body"
     return field, f"{script_id}:{value}"

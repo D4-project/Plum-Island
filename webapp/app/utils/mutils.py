@@ -162,6 +162,15 @@ def package_list(source, size):
     return [source[i : i + size] for i in range(0, len(source), size)]
 
 
+def normalized_field_values(values):
+    """Yield nonempty field strings in the form used for indexing and matching."""
+    for value in values:
+        if value is not None:
+            text = str(value).strip().lower()
+            if text:
+                yield text
+
+
 def lowercase_dict(input_dict):
     """
     Lowercase_values of dict of list

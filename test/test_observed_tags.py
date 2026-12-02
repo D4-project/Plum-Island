@@ -67,6 +67,24 @@ class ObservedTagsTest(unittest.TestCase):
         self.indexer.replace_field_values_batch("port", [{"uid": "u", "port": ["443"]}])
         self.assertEqual(self.indexer.get_observed_tags(), ["proto:ssh"])
 
+    def test_ingest_and_replacement_trim_titles_and_remove_legacy_membership(self):
+        """A field-only backfill and a normal ingest must use identical keys."""
+        self.indexer.add_documents_batch(
+            [{"uid": "u", "ip": "8.8.8.8", "http_title": [" Old title ", "\t"]}]
+        )
+        self.assertEqual(self.store.smembers("http_titles:u"), {"old title"})
+        self.assertEqual(self.store.smembers("http_title:old title"), {"u"})
+        self.store.data["http_titles:u"].add(" old title ")
+        self.store.data["http_title: old title "] = {"u", "other"}
+        self.indexer.replace_field_values_batch(
+            "http_title", [{"uid": "u", "http_title": [" New  title ", "  ", None]}]
+        )
+        self.assertEqual(self.store.smembers("http_title: old title "), {"other"})
+        self.assertFalse(self.store.smembers("http_title:old title"))
+        self.assertFalse(self.store.smembers("http_title:"))
+        self.assertEqual(self.store.smembers("http_title:new  title"), {"u"})
+        self.assertEqual(self.store.smembers("http_titles:u"), {"new  title"})
+
     def test_read_cost_depends_on_tags_not_documents(self):
         """No keyspace scan or UID membership read is used by the catalogue."""
         self.store.data["tag_catalogue"] = {f"product:p{n}" for n in range(1001)}

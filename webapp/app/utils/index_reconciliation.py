@@ -12,6 +12,7 @@ from uuid import uuid4
 
 try:
     from .kvrocks import KVrocksIndexer
+    from .mutils import normalized_field_values
     from .search_query import iter_criteria
     from .scan_ports import build_scan_port, queue_scan_port, read_scan_ports
     from .index_generations import (
@@ -27,6 +28,7 @@ try:
     from .result_parser import parse_json, prepare_kvrocks_document
 except ImportError:
     from kvrocks import KVrocksIndexer
+    from mutils import normalized_field_values
     from search_query import iter_criteria
     from scan_ports import build_scan_port, queue_scan_port, read_scan_ports
     from index_generations import (
@@ -194,8 +196,7 @@ def unchanged_capture_fields(before, document):
         else []
     )
     return before["engine"] == stored_engine and all(
-        set(before[field])
-        == {value.lower() for value in document.get(field, []) if value}
+        set(before[field]) == set(normalized_field_values(document.get(field, [])))
         for field in CAPTURE_FIELDS
     )
 
@@ -604,6 +605,7 @@ def reconciliation_status(raw):
 def exact_anchor(client, criteria, coverage):
     """Select a positive indexed predicate only when its historical coverage is known."""
     anchors = []
+    implicit_nmap = None
     for field, values in criteria.items():
         if (
             field.startswith("!")
@@ -612,14 +614,19 @@ def exact_anchor(client, criteria, coverage):
         ):
             continue
         for value in values if isinstance(values, list) else [values]:
+            value = str(value).strip().lower()
             if (
                 field == "http_header"
                 and value not in coverage["HTTP_HEADER_COLLECTION"]
             ):
                 continue
-            key = f"{field}:{str(value).lower()}"
+            key = f"{field}:{value}"
+            if key == "engine:nmap":
+                # Only Masscan is stored. Prefer any direct index in this AND group.
+                implicit_nmap = key
+                continue
             anchors.append((client.scard(key), key))
-    return min(anchors)[1] if anchors else None
+    return min(anchors)[1] if anchors else implicit_nmap
 
 
 class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
@@ -758,7 +765,8 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
         parent = self.raw.get(ACTIVE) or ""
         if not self.raw.execute_command("COMMAND", "INFO", "COPY"):
             raise RuntimeError("Online index generations require Kvrocks COPY support")
-        full = force_full or not previous
+        # A replaced full build still owes an inventory of Meili-only captures.
+        full = force_full or not previous or bool(replaced and replaced.get("full"))
         job = {
             "id": uuid4().hex,
             "parent": parent,
@@ -911,6 +919,12 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
             )
             values = [str(dict(item)["id"]) for item in page.results]
             next_cursor = cursor + len(values) if len(values) == self.batch_size else 0
+        elif key == "engine:nmap":
+            # Stream the complement; a checkpoint still advances on an all-Masscan page.
+            next_cursor, page = client.sscan(
+                "all_uids", cursor=cursor, count=self.batch_size
+            )
+            values = list(index_for(client).get_engine_uids("nmap", scoped_uids=page))
         else:
             next_cursor, values = client.sscan(
                 key, cursor=cursor, count=self.batch_size

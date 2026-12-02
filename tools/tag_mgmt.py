@@ -1268,9 +1268,9 @@ def delete_rules(args):
             )
         else:
             yaml_file = Path(args.tags_file).resolve()
-            source_uuid = parse_tag_rule_yaml(yaml_file.read_text(encoding="utf-8"))[
-                "uuid"
-            ]
+            source_uuid = parse_tag_rule_yaml(
+                yaml_file.read_text(encoding="utf-8"), validate_operands=False
+            )["uuid"]
             summary["selector"] = f"uuid={source_uuid}"
             rule = db.session.query(TagRules).filter_by(uuid=source_uuid).one_or_none()
 

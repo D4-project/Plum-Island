@@ -31,7 +31,13 @@ class StorageRevisionTest(unittest.TestCase):
             "502d749b9d26a483ffe9100ddc68fe31564608ccbbd992aacdb537802d3984aa"
         )
         self.assertEqual(compatible_code_revision(deployed), canonical)
-        self.assertEqual(code_revision(), canonical)
+        cached_writer = (
+            "f0d8c0342efbcd4560ce245ae6266cc559048e260d8b28891d77e26c94aa5358"
+            "0dd34bf0ea3f055f769efe0fa5c2f0c64a449e65767f3c66cdc1ebc94fbcd33a"
+        )
+        self.assertEqual(compatible_code_revision(cached_writer), canonical)
+        # Older generations can have exact membership keys with untrimmed text.
+        self.assertNotEqual(code_revision(), canonical)
 
     def test_copy_fix_keeps_published_coverage_and_frozen_revision(self):
         """Existing jobs and document coverage use the pre-fix fingerprint."""

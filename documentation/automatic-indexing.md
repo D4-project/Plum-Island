@@ -211,6 +211,24 @@ The previous generation remains searchable until the new one publishes. The
 replacement plans against the active generation and replays the inherited journal
 from the beginning, applying the new rules to entries received before the switch.
 
+Ingestion and retagging trim leading and trailing whitespace and compare text
+case-insensitively. Internal whitespace remains significant. For example,
+`http_title:"login - cyberpanel"` matches a title with extra spaces around the
+whole title. The spaces on either side of the hyphen are required. The rule
+checker, YAML importer and editor report surrounding whitespace in an operand.
+Previously saved rules still run with their operands trimmed.
+
+Upgrading from a build that stored padded Kvrocks keys changes the evaluator
+revision. The scheduler queues a historical reconciliation to repair those keys. A checkpoint
+from the old evaluator is replaced using the retained ingestion journal.
+If the interrupted job was a full rebuild, its replacement inventories
+Meilisearch as well, including captures present only there.
+
+`engine:nmap` includes explicit Nmap reports and older reports without an
+engine marker. Kvrocks stores only Masscan membership. A retag for Nmap alone
+streams the UID set in batches and excludes Masscan. A rule combining
+`engine:nmap AND port:443` can start from the port index.
+
 A normal rule-only update uses normalized Kvrocks fields and previous per-rule
 contributions. It scans the union of old matches and safe positive exact
 candidates when possible. Broad

@@ -422,6 +422,21 @@ class ReconciliationIntegrationTest(ReconciliationCase):
         self.assertEqual(old.smembers("tags:one"), {"type:server"})
         self.assertEqual(current.smembers("tag:proto:https"), {"one"})
 
+    def test_replacing_full_checkpoint_preserves_meili_only_candidates(self):
+        """A new revision must finish the source inventory owed by a blocked rebuild."""
+        self.publish(self.first)
+        queue_snapshot(self.raw, self.first, full=True)
+        worker = self.worker()
+        self.assertTrue(worker.start())
+        self.assertTrue(worker.job["full"])
+        worker.checkpoint(phase="blocked")
+        self.documents["meili-only"] = source("meili-only")
+        self.publish(snapshot([("nmap", "engine:nmap", ["type:server"])]))
+        self.assertEqual(
+            GenerationClient(self.raw).smembers("rule_matches:nmap"),
+            {"one", "meili-only"},
+        )
+
     def test_incremental_change_uses_no_meili_and_tombstones_empty_sets(self):
         """Incremental change uses no meili and tombstones empty sets."""
         self.publish(self.first)
@@ -535,6 +550,83 @@ class ReconciliationIntegrationTest(ReconciliationCase):
         self.assertEqual(
             self.raw.smembers(CONTROL + "processed:" + worker.job["id"]), {"one"}
         )
+
+    def test_title_rule_trims_edges_at_ingestion_and_retag(self):
+        """A quoted CyberPanel title must select the same reports in both paths."""
+        empty = snapshot([])
+        self.publish(empty)
+
+        def title_report(uid, title):
+            report = source(uid)
+            report["body"]["ports"][0]["scripts"] = [
+                {"id": "http-title", "output": title}
+            ]
+            return report
+
+        titles = [
+            " Login - CyberPanel ",
+            "Login - CyberPanel",
+            "\tLOGIN - CYBERPANEL\n",
+            "Login-CyberPanel",
+        ]
+        for i, title in enumerate(titles):
+            ingest_sources(self.raw, [title_report(f"old-{i}", title)], empty)
+        padded = snapshot(
+            [("panel", 'http_title:" Login - CyberPanel "', ["product:cyberpanel"])]
+        )
+        self.meili.reset_mock()
+        self.publish(padded)
+        for i, title in enumerate(titles):
+            ingest_sources(self.raw, [title_report(f"new-{i}", title)], padded)
+        active = GenerationClient(self.raw)
+        expected = {f"{prefix}-{i}" for prefix in ("old", "new") for i in range(3)}
+        self.assertEqual(active.smembers("tag:product:cyberpanel"), expected)
+        self.assertEqual(active.smembers("rule_matches:panel"), expected)
+
+        plain = snapshot(
+            [("panel", 'http_title:"Login - CyberPanel"', ["product:cyberpanel"])]
+        )
+        self.publish(plain)
+        active = GenerationClient(self.raw)
+        self.assertEqual(active.smembers("tag:product:cyberpanel"), expected)
+        self.assertEqual(active.smembers("rule_matches:panel"), expected)
+        self.meili.get_document.assert_not_called()
+
+    def test_implicit_nmap_rule_plans_and_publishes_without_a_nmap_index(self):
+        """Nmap uses a direct port anchor when available and a paged complement otherwise."""
+        empty = snapshot([])
+        self.publish(empty)
+        masscan = source("masscan")
+        masscan["body"]["engine"] = "masscan"
+        explicit = source("explicit-nmap", "80")
+        explicit["body"]["engine"] = "nmap"
+        ingest_sources(self.raw, [masscan, explicit], empty)
+        self.meili.reset_mock()
+        for query, anchor, expected in (
+            ("engine:nmap AND port:443", "port:443", {"one"}),
+            ("engine:nmap", "engine:nmap", {"one", "explicit-nmap"}),
+        ):
+            with self.subTest(query=query):
+                state = snapshot([("scanner", query, ["type:server"])])
+                queue_snapshot(self.raw, state)
+                worker = self.worker()
+                worker.start()
+                self.assertEqual(
+                    set(worker.candidate_sources()),
+                    {"rule_drift", "rule_matches:scanner", anchor},
+                )
+                self.publish(state)
+                active = GenerationClient(self.raw)
+                self.assertEqual(active.smembers("rule_matches:scanner"), expected)
+                self.assertEqual(active.smembers("tag:type:server"), expected)
+                self.assertFalse(active.exists("engine:nmap"))
+        ingest_sources(
+            self.raw, [source("unmarked-live"), dict(masscan, id="masscan-live")], state
+        )
+        self.assertEqual(
+            active.smembers("tag:type:server"), expected | {"unmarked-live"}
+        )
+        self.meili.get_document.assert_not_called()
 
     def test_lost_commit_reply_does_not_corrupt_published_state(self):
         """A lost EXEC acknowledgement must not undo a successful publication."""

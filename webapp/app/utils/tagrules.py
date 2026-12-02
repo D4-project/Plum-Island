@@ -11,14 +11,14 @@ from threading import RLock
 from uuid import UUID
 
 import yaml
-from plum_antibodies import validate_tags
+from plum_antibodies import validate_tags, validate_term_whitespace
 
 try:
-    from .mutils import lowercase_dict
-    from .search_query import Expression, iter_criteria, map_criteria
+    from .mutils import lowercase_dict, normalized_field_values
+    from .search_query import Expression, iter_criteria, map_criteria, tokenize_query
 except ImportError:
-    from mutils import lowercase_dict
-    from search_query import Expression, iter_criteria, map_criteria
+    from mutils import lowercase_dict, normalized_field_values
+    from search_query import Expression, iter_criteria, map_criteria, tokenize_query
 
 logger = logging.getLogger("flask_appbuilder")
 
@@ -112,9 +112,16 @@ def format_tags_text(tags):
     return "\n".join(normalized)
 
 
-def parse_tag_rule_yaml(yaml_body):
+def _validate_rule_operands(query):
+    """Check authored terms before the runtime parser normalizes legacy queries."""
+    for token in tokenize_query(query):
+        if token.kind == "TERM":
+            validate_term_whitespace(token.value)
+
+
+def parse_tag_rule_yaml(yaml_body, *, validate_operands=True):
     """
-    Parse and normalize one tag rule YAML payload.
+    Parse a rule YAML. Deletion by UUID may read a legacy query without linting it.
     """
     try:
         payload = yaml.safe_load(yaml_body or "")
@@ -142,6 +149,8 @@ def parse_tag_rule_yaml(yaml_body):
         raise ValueError("Tag rule YAML requires a non-empty 'query'")
     if not tags:
         raise ValueError("Tag rule YAML requires at least one tag")
+    if validate_operands:
+        _validate_rule_operands(query)
 
     return {
         "uuid": rule_uuid,
@@ -165,6 +174,7 @@ def normalize_tag_rule_fields(description, query, tags_value):
         raise ValueError("Tag rule requires a non-empty search query")
     if not tags:
         raise ValueError("Tag rule requires at least one tag")
+    _validate_rule_operands(query)
     return {
         "description": description,
         "query": query,
@@ -278,17 +288,7 @@ def _normalized_document_values(document, field, script_id=""):
     if not isinstance(values, list):
         values = [values]
 
-    normalized = []
-    seen = set()
-    for value in values:
-        if value is None:
-            continue
-        candidate = str(value).strip().lower()
-        if not candidate or candidate in seen:
-            continue
-        seen.add(candidate)
-        normalized.append(candidate)
-    return normalized
+    return list(dict.fromkeys(normalized_field_values(values)))
 
 
 def _document_field_matches(document, field, suffix, value):

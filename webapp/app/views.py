@@ -1875,6 +1875,7 @@ class KVSearchView(BaseView):
 
             key, value = part.split(":", 1)
             key = key.lower()
+            value = value.strip()
             # Determine base key without modifier
             base_key = key
             matched_suffix = ""

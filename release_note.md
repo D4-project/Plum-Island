@@ -1,5 +1,10 @@
 # Unreleased
 
+- Trim surrounding whitespace consistently during tagging, Kvrocks indexing and
+  historical retagging. Report padded values in the rule editor and YAML importer.
+  The CyberPanel rule now uses `http_title:"login - cyberpanel"`.
+- Include historical reports without an engine marker when retagging `engine:nmap`.
+
 - Apply Plum-Island's configured minimum severity to console messages from
   libraries that set their own log levels. Name Plum-Island in the settings
   restart prompts.

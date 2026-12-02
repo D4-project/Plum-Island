@@ -3,12 +3,14 @@
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 import os
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
 from app.utils.tag_reconciliation import RulePlan, fingerprint, rule_snapshot
 from app.utils import index_reconciliation
 from app.utils.index_reconciliation import ReconciliationWorker, coverage_profile
@@ -30,6 +32,62 @@ def snapshot(rules, headers=None):
 
 class RulePlanTest(unittest.TestCase):
     """Changing one rule must not destroy other producers or invent matches."""
+
+    def test_padding_normalization_requires_evidence_for_telnet_option_32(self):
+        """A negotiation prefix alone cannot distinguish XDISPLOC from other options."""
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "webapp/tags/tags/telnet_xdisploc.yaml"
+        )
+        rule = yaml.safe_load(path.read_text(encoding="utf-8"))
+        plan = RulePlan(snapshot([("xdisploc", rule["query"], rule["tags"])]))
+        for verb in ("FB", "FD", "FC", "FE", "FA"):
+            command = rf"\xFF\x{verb}"
+            for value, expected in (
+                (command + r"\x20", True),
+                (command + r" \xFF\xFB\x01", True),
+                (command + r"\x01", False),
+                (command + " ", False),
+            ):
+                with self.subTest(value=value):
+                    tags, _ = plan.evaluate({"banner": [value]})
+                    self.assertEqual("proto:x-window" in tags, expected)
+
+    def test_legacy_padded_terms_match_trimmed_values_and_preserve_inner_spaces(self):
+        """Frozen rules still work after authoring starts rejecting padded values."""
+        state = snapshot(
+            [
+                ("exact", 'http_title:" Login  Page "', ["type:server"]),
+                ("prefix", 'banner.bg:" FTP "', ["proto:ftp"]),
+                ("nse", 'nse.body:banner.lk:" ready "', ["type:site"]),
+                ("header", 'http_headval:server:" Test "', ["type:webserver"]),
+            ],
+            {"server": True},
+        )
+        plan = RulePlan(state)
+
+        def matches(title, banner, output, header):
+            document = {
+                "http_title": [title],
+                "banner": [banner],
+                "http_headval": [header],
+            }
+            raw = {
+                "body": {"ports": [{"scripts": [{"id": "banner", "output": output}]}]}
+            }
+            return set(plan.evaluate(document, force=True, source=raw)[1])
+
+        self.assertEqual(
+            matches("\tLOGIN  PAGE\n", " FTP demo", "a ready b", "server:test"),
+            set(state["rules"]),
+        )
+        self.assertEqual(
+            matches("Login  Page", "FTP demo", "ready", "server:test"),
+            set(state["rules"]),
+        )
+        self.assertEqual(
+            matches(" Login Page ", "xFTP", "read only", "server:testing"), set()
+        )
 
     def test_ingestion_plan_compiles_once_per_revision_across_threads(self):
         """Parallel batches share one plan and a fresh cache starts cold."""
