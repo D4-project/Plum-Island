@@ -18,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "webapp/app/utils"))
 from kvrocks import KVrocksIndexer  # pylint: disable=wrong-import-position
+from index_generations import GenerationClient  # pylint: disable=wrong-import-position
 from search_query import compile_query  # pylint: disable=wrong-import-position
 from search_plan import CandidatePlanner  # pylint: disable=wrong-import-position
 from search_timestamps import search_timestamps  # pylint: disable=wrong-import-position
@@ -160,6 +161,29 @@ def make_indexer(sets=None):
     return indexer
 
 
+class ManagedMemoryReader(GenerationClient):
+    """Record logical reads from a managed generation in the fixture store."""
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+    def chain(self):
+        return [self.generation]
+
+    def pipeline(self, transaction=True):
+        return self.raw.pipeline(transaction=transaction)
+
+    def scan_iter(self, match="*", count=100):
+        return self.raw.scan_iter(match=match, count=count)
+
+
+def managed_reader(indexer):
+    """Attach a managed reader to a previously seeded logical index."""
+    store = indexer.r
+    indexer.r = ManagedMemoryReader(store, "active")
+    return store
+
+
 def sample_indexer():
     return make_indexer(
         {
@@ -224,6 +248,121 @@ class SearchMatchingTest(unittest.TestCase):
                     expected & {"u2", "u4"},
                 )
 
+    def test_prefix_scan_keeps_literal_values_and_scoped_matches(self):
+        value = "aem ?[x]*\\"
+        prefix = f"http_title:{value}"
+        criteria = {"http_title.bg": [value]}
+        keys = {
+            prefix: {"exact"},
+            prefix + " portal:fr": {"suffix"},
+            f"http_title:custom {value}": {"contains-only"},
+            "http_title:aem axxx": {"glob-only"},
+        }
+        for scope, expected in (
+            (None, {"exact", "suffix"}),
+            ({"suffix", "contains-only", "glob-only"}, {"suffix"}),
+        ):
+            with self.subTest(scope=scope):
+                indexer = make_indexer(keys)
+                result = (
+                    indexer.get_uids_by_criteria(criteria)
+                    if scope is None
+                    else indexer.get_uids_by_criteria_scoped(criteria, scope)
+                )
+                self.assertEqual(set(result), expected)
+                self.assertEqual(
+                    [pattern for pattern, _ in indexer.r.scans],
+                    [r"http_title:aem \?\[x\]\*\\*"],
+                )
+
+    def test_nested_prefixes_require_the_same_uid(self):
+        keys = {
+            "http_title:aem sign in": {"short", "both"},
+            "http_title:aem sign in admin": {"long", "both"},
+            "http_title:welcome to aem sign in admin": {"other"},
+            "port:443": {"short", "both", "other"},
+        }
+        for criteria, expected in (
+            (
+                {"http_title.begin": ["aem sign in", "aem sign in admin"]},
+                {"long", "both"},
+            ),
+            ({"http_title.bg": ["aem sign in admin"], "port": ["443"]}, {"both"}),
+            ({"http_title.bg": ["aem sign in", "welcome"]}, set()),
+        ):
+            with self.subTest(criteria=criteria):
+                indexer = make_indexer(keys)
+                self.assertEqual(set(indexer.get_uids_by_criteria(criteria)), expected)
+                self.assertEqual(
+                    set(
+                        indexer.get_uids_by_criteria_scoped(criteria, {"both", "other"})
+                    ),
+                    expected & {"both", "other"},
+                )
+
+    def test_scoped_substring_reads_only_known_values_and_verifies_membership(self):
+        cases = (
+            ("http_title", "sign ?in", "welcome: sign ?in (admin)"),
+            ("http_server", "nginx", "custom nginx/2"),
+            ("banner", "smtp", "220 testing SMTP".lower()),
+        )
+        for field, needle, value in cases:
+            with self.subTest(field=field):
+                indexer = make_indexer(
+                    {
+                        f"{field}:{value}": {"present", "outside"},
+                        f"{field}s:present": {value},
+                        f"{field}s:unrelated": {"unrelated"},
+                    }
+                )
+                store = managed_reader(indexer)
+                scope = {"present", "unrelated", "empty"}
+                store.strings.update({f"coverage:{uid}": "profile" for uid in scope})
+                criteria = {f"{field}.like": [needle]}
+                self.assertEqual(
+                    set(indexer.get_uids_by_criteria_scoped(criteria, scope)),
+                    {"present"},
+                )
+                self.assertEqual(store.scans, [])
+                self.assertEqual(
+                    store.batches[-1][1], [("member", f"{field}:{value}", "present")]
+                )
+
+    def test_scoped_substring_falls_back_when_coverage_or_membership_is_uncertain(self):
+        for condition, expected in (
+            ("no coverage", {"legacy"}),
+            ("stale per-UID value", {"legacy"}),
+            ("large scope", {"legacy"}),
+            ("unsupported field", {"legacy"}),
+        ):
+            with self.subTest(condition=condition):
+                field = (
+                    "http_etag" if condition == "unsupported field" else "http_title"
+                )
+                indexer = make_indexer(
+                    {
+                        f"{field}:welcome aem": {"legacy"},
+                        f"{field}s:legacy": {"old aem"},
+                    }
+                )
+                store = managed_reader(indexer)
+                scope = {"legacy"}
+                if condition != "no coverage":
+                    store.strings["coverage:legacy"] = "profile"
+                if condition == "large scope":
+                    scope.update(
+                        f"uid{n}" for n in range(indexer.SCOPED_SUBSTRING_LIMIT)
+                    )
+                result = indexer.get_uids_by_criteria_scoped(
+                    {f"{field}.lk": ["aem"]}, scope
+                )
+                self.assertEqual(set(result), expected)
+                self.assertEqual(
+                    [pattern for pattern, _ in store.scans], [f"{field}:*"]
+                )
+                if condition in {"large scope", "unsupported field"}:
+                    self.assertEqual(store.batches, [])
+
     def test_repeated_values_multifield_and_inputs_unchanged(self):
         indexer = sample_indexer()
         criteria = {"http_server.lk": ["nginx", "proxy"], "port": ["443"]}
@@ -278,7 +417,7 @@ class SearchMatchingTest(unittest.TestCase):
         )
         self.assertEqual(indexer._get_uids_for_http_headval("x*:php", "bg"), {"u1"})
         self.assertIn(
-            r"http_headval:x\*:*", [pattern for pattern, _ in indexer.r.scans]
+            r"http_headval:x\*:php*", [pattern for pattern, _ in indexer.r.scans]
         )
         for raw in ("missing", ":php", "x:", "bad name:php", "x" * 129 + ":php"):
             self.assertEqual(indexer._get_uids_for_http_headval(raw, "lk"), set())
@@ -495,6 +634,50 @@ class SearchConsumerTest(unittest.TestCase):
         self.assertEqual(set(full["results"]), {"8.8.8.8", "1.1.1.1"})
         self.assertEqual(page["results"], {"8.8.8.8": ["u1"]})
         self.assertEqual(page["timestamps"]["8.8.8.8"]["max_seen"], 200)
+
+    def test_prefix_disjunction_and_exclusion_through_debug_page_and_export(self):
+        self.indexer.r.sets.update(
+            {
+                "http_title:aem sign in": {"u1", "span"},
+                "http_title:aem sign in admin": {"u2"},
+                "http_title:crxde lite": {"u3"},
+                "http_title:welcome to crxde lite": {"u2"},
+            }
+        )
+        query = '(http_title.bg:"AEM Sign In" OR http_title.begin:"CRXDE Lite") AND NOT port:80'
+        full = self.view.execute_search(query, 200, 300)
+        page = self.view.execute_search_page(query + " debug", 200, 300, limit=1)
+        self.assertEqual(set(full["results"]), {"1.1.1.1", "8.8.8.8", "9.9.9.9"})
+        self.assertEqual(page["results"], {"9.9.9.9": ["u3"]})
+        self.assertTrue(page["pagination"]["stopped_in_window"])
+        next_page = self.view.execute_search_page(
+            query, 200, 300, cursor_ts=300, seen_ips={"9.9.9.9"}, limit=1
+        )
+        self.assertEqual(next_page["results"], {"8.8.8.8": ["u1"]})
+        self.assertFalse(next_page["pagination"]["has_more"])
+        self.assertEqual(
+            [pattern for pattern, _ in self.indexer.r.scans],
+            ["http_title:aem sign in*", "http_title:crxde lite*"] * 3,
+        )
+
+    def test_scoped_substring_preserves_pages_and_exports_after_an_exact_seed(self):
+        store = managed_reader(self.indexer)
+        for uid, value in (
+            ("u1", "nginx"),
+            ("u2", "apache"),
+            ("u3", "apache"),
+            ("span", "nginx"),
+        ):
+            store.sets[f"http_servers:{uid}"] = {value}
+            store.strings[f"coverage:{uid}"] = "profile"
+        query = "port:443 AND (http_server.lk:ginx OR http_server.lk:pache)"
+        page = self.view.execute_search_page(query + " debug", 200, 300, limit=1)
+        full = self.view.execute_search(query, 200, 300)
+        self.assertEqual(page["results"], {"9.9.9.9": ["u3"]})
+        self.assertTrue(page["pagination"]["stopped_in_window"])
+        self.assertNotIn("SCAN", page["debug"]["kvrocks"]["commands"])
+        self.assertEqual(set(full["results"]), {"1.1.1.1", "8.8.8.8", "9.9.9.9"})
+        self.assertEqual(store.scans, [])
 
     def test_adjacent_windows_and_repeated_ip(self):
         self.add_doc("recent", "8.8.8.8", 86402, 86402, "nginx", "443")

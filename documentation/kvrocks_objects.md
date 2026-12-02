@@ -196,16 +196,13 @@ Exact search reads:
 SMEMBERS {field}:{value}
 ```
 
-Prefix and substring searches scan field keys:
-
-```text
-SCAN {field}:*
-```
-
-Then each candidate key is tested in Python:
-
-- `field.bg:value` or `field.begin:value`: value starts with the requested text
-- `field.lk:value` or `field.like:value`: value contains the requested text
+- `field.bg:value` or `field.begin:value` seeks matching keys with
+  `SCAN MATCH {field}:{escaped-value}*`. Plum checks the literal prefix before
+  reading matching UID sets.
+- `field.lk:value` or `field.like:value` tests whether a value contains the
+  requested text. For small, covered scopes in a managed generation, title,
+  server and banner lookups can read `{field}s:{uid}` directly and verify positive
+  matches. Other scopes scan `{field}:*`.
 
 The result set is built by intersecting fields inside one query group.
 `OR` queries are evaluated as separate groups and unioned by the caller.

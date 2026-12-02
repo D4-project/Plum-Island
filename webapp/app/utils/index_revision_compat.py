@@ -13,6 +13,16 @@ TRIMMED_VALUE_REVISION = (
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Scoped substring searches leave the parser and index format unchanged.
+    (
+        "81ac9361e7a07a147ae4e7d25a97278773043c666965530967d3fb10c09019c6a"
+        "8be4d7588b361511ea65b3a383b853e575d1dfa97a0fce6205ab954b33c3acf"
+    ): TRIMMED_VALUE_REVISION,
+    # Prefix searches only change how read-side candidate keys are found.
+    (
+        "3059ff0f03a4366d89ab0a8dc348acf8f24350057814735063c89d093c5f04"
+        "3689efa001f71f573cf897474d201e2cc88abe851c3bd8fc2f78ab01f85bbd84d5"
+    ): TRIMMED_VALUE_REVISION,
     # Optional checkpoint counters do not affect candidate selection or data.
     (
         "64d7a8650bd9948c4b916d776d86e240f27f142a8fe37bd32ddb75a440e9c867"

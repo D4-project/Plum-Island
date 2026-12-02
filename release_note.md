@@ -1,5 +1,11 @@
 # Unreleased
 
+- Seek the requested value prefix directly in Kvrocks for `.bg` and `.begin`
+  in Search Scans, Discovery and exports. Keep frozen retag revisions compatible.
+- Use per-observation titles, HTTP server values and banners for `.lk` searches
+  on small candidate sets with managed index coverage. Keep the existing scan
+  for broad scopes and when coverage or matching index membership is uncertain.
+
 - Validate HTTP header requirements once per historical retag plan. Compatible
   captures reuse that validation. Checkpoints from the trimmed-value release
   retain their revision when resuming.

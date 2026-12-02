@@ -30,6 +30,9 @@ class KVrocksIndexer:
     """Manage Kvrocks search indexes and document metadata."""
 
     TAG_CATALOGUE_KEY = "tag_catalogue"
+    # Bound extra reads and use fields with paired value sets per managed UID.
+    SCOPED_SUBSTRING_FIELDS = frozenset({"http_title", "http_server", "banner"})
+    SCOPED_SUBSTRING_LIMIT = 128
     TAG_CATALOGUE_BATCH_SIZE = 500
     accepts_source_documents = True
 
@@ -371,7 +374,11 @@ class KVrocksIndexer:
                             if any(str(v).strip().lower() == "masscan" for v in values)
                             else []
                         )
-                    if field in {"engine", "nodata"} and not values and not previous_values:
+                    if (
+                        field in {"engine", "nodata"}
+                        and not values
+                        and not previous_values
+                    ):
                         # Sparse fields need a tombstone only to remove old values.
                         continue
                     for previous_value in previous_values:
@@ -544,6 +551,69 @@ class KVrocksIndexer:
         """
         return "".join(f"\\{char}" if char in "\\*?[]" else char for char in str(value))
 
+    def _get_uids_for_prefix(self, key_prefix, value, scoped_uids=None):
+        """Seek the literal field and value prefix in each visible generation."""
+        if scoped_uids is not None and not scoped_uids:
+            return set()
+        prefix = f"{key_prefix}{value}"
+        matches = set()
+        for key in self.r.scan_iter(match=f"{self._escape_redis_glob(prefix)}*"):
+            if not key.startswith(prefix):
+                continue
+            uids = self.r.smembers(key)
+            matches.update(uids if scoped_uids is None else uids & scoped_uids)
+        return matches
+
+    def _match_small_substring_scope(self, field, value, uids):
+        """Use per-UID values when managed coverage supports absence checks."""
+        if (
+            len(uids) > self.SCOPED_SUBSTRING_LIMIT
+            or field not in self.SCOPED_SUBSTRING_FIELDS
+        ):
+            return None
+
+        client = self.r
+        if not isinstance(client, GenerationClient) or not client.chain()[0]:
+            return None
+        candidates = sorted(uids)
+        pipe = client.pipeline(transaction=False)
+        for uid in candidates:
+            pipe.get(f"coverage:{uid}")
+        if not all(pipe.execute()):
+            return None
+
+        for uid in candidates:
+            pipe.smembers(f"{field}s:{uid}")
+        matches = [
+            (uid, indexed)
+            for uid, values in zip(candidates, pipe.execute())
+            for indexed in values
+            if value in indexed
+        ]
+        if not matches:
+            return set()
+
+        # A stale value must not create a match. If an index pair disagrees,
+        # the established value-to-UID lookup still decides the result.
+        for uid, indexed in matches:
+            pipe.sismember(f"{field}:{indexed}", uid)
+        if not all(pipe.execute()):
+            return None
+        return {uid for uid, _ in matches}
+
+    def _get_uids_for_substring(self, field, value, scoped_uids):
+        """Match a substring using a bounded candidate scope or the value index."""
+        if not scoped_uids:
+            return set()
+        local = self._match_small_substring_scope(field, value, scoped_uids)
+        if local is not None:
+            return local
+        matches = set()
+        for key in self.r.scan_iter(f"{field}:*"):
+            if value in key.split(":", 1)[1]:
+                matches.update(self.r.smembers(key).intersection(scoped_uids))
+        return matches
+
     def _get_uids_for_http_headval(self, raw_value, suffix="", scoped_uids=None):
         """
         Resolve http_headval:header[.modifier]:value against exact header names.
@@ -571,8 +641,11 @@ class KVrocksIndexer:
         if suffix not in ("like", "lk", "begin", "bg"):
             return set()
 
-        matching_uids = set()
         key_prefix = f"http_headval:{header_name}:"
+        if suffix in ("begin", "bg"):
+            return self._get_uids_for_prefix(key_prefix, search_value, scoped_uids)
+
+        matching_uids = set()
         escaped_prefix = f"http_headval:{self._escape_redis_glob(header_name)}:"
         for key in self.r.scan_iter(match=f"{escaped_prefix}*"):
             if not key.startswith(key_prefix):
@@ -777,6 +850,15 @@ class KVrocksIndexer:
                     if not partial_result:
                         return []
                     remaining_criteria.pop(field)
+                elif suffix in ("begin", "bg") and remaining_criteria[field]:
+                    # The prefix itself supplies the initial UID set.
+                    values = remaining_criteria.pop(field)
+                    for value in values if isinstance(values, list) else [values]:
+                        partial_result = self._get_uids_for_prefix(
+                            f"{base_field}:", value, partial_result
+                        )
+                        if not partial_result:
+                            return []
                 else:
                     logger.debug(
                         "No usable criteria get uid list from Base field: %s",
@@ -798,7 +880,6 @@ class KVrocksIndexer:
 
             for value in values:
                 base_field, suffix = self._split_field_modifier(field)
-                matching_uids = set()
 
                 if base_field == "http_headval":
                     partial_result = partial_result.intersection(
@@ -810,22 +891,16 @@ class KVrocksIndexer:
                     )
                     continue
 
-                # handle .like / .lk / .begin / .bg
-                if suffix in ("like", "lk", "begin", "bg", "not", "nt"):
-                    # substring = value.rstrip("*")
-                    for key in self.r.scan_iter(f"{base_field}:*"):
-                        val = key.split(":", 1)[1]
-                        # If NOT is needed here later, use the already scoped
-                        # partial_result to subtract matching keys instead of
-                        # rescanning every UID value ad hoc.
-                        # IF like or begin we select it.
-                        if (suffix in ("like", "lk") and value in val) or (
-                            suffix in ("begin", "bg") and val.startswith(value)
-                        ):
-                            matching_uids.update(
-                                self.r.smembers(key).intersection(partial_result)
-                            )
-                    partial_result = partial_result.intersection(matching_uids)
+                if suffix in ("begin", "bg"):
+                    partial_result = self._get_uids_for_prefix(
+                        f"{base_field}:", value, partial_result
+                    )
+                elif suffix in ("like", "lk"):
+                    partial_result = self._get_uids_for_substring(
+                        base_field, value, partial_result
+                    )
+                elif suffix in ("not", "nt"):
+                    partial_result = set()
                 else:
                     # exact match
                     uids = self.r.smembers(f"{base_field}:{value}")
@@ -897,16 +972,15 @@ class KVrocksIndexer:
                             scoped_uids=partial_result,
                         )
                     )
-                elif suffix in ("like", "lk", "begin", "bg", "not", "nt"):
-                    for key in self.r.scan_iter(f"{base_field}:*"):
-                        val = key.split(":", 1)[1]
-                        if (suffix in ("like", "lk") and value in val) or (
-                            suffix in ("begin", "bg") and val.startswith(value)
-                        ):
-                            value_uids.update(
-                                self.r.smembers(key).intersection(partial_result)
-                            )
-                else:
+                elif suffix in ("begin", "bg"):
+                    value_uids = self._get_uids_for_prefix(
+                        f"{base_field}:", value, partial_result
+                    )
+                elif suffix in ("like", "lk"):
+                    value_uids = self._get_uids_for_substring(
+                        base_field, value, partial_result
+                    )
+                elif suffix not in ("not", "nt"):
                     value_uids.update(
                         self.r.smembers(f"{base_field}:{value}").intersection(
                             partial_result

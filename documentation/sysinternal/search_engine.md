@@ -220,17 +220,25 @@ http_headval:x-powered-by.lk:php
 => [{"http_headval.lk": ["x-powered-by:php"]}]
 ```
 
-Exact generic matching reads `SMEMBERS {field}:{value}`. Modifier searches scan
-`{field}:*` and compare the value portion in Python. `.like`/`.lk` mean substring;
-`.begin`/`.bg` mean prefix. Preserve literal text, including colons and backslash
-sequences; do not substitute glob matching for these comparisons.
+Exact generic matching reads `SMEMBERS {field}:{value}`. `.like`/`.lk` normally
+scan `{field}:*` and test whether the value contains the search text. For a scope
+of at most 128 UIDs in a managed generation, `http_title`, `http_server` and
+`banner` can use the paired value sets for those UIDs. Each UID must have a
+coverage record. Verify positive matches through the value-to-UID index and fall
+back to the regular key scan if coverage is missing or a membership differs.
+This also applies after an exact criterion narrows a full search. `.begin`/`.bg`
+send `SCAN MATCH {field}:{escaped-value}*` through the generation reader, so
+Kvrocks can seek directly to the value prefix. Plum still checks the returned
+keys against that literal prefix. This applies to paged UI and Discovery search
+and to full search/export. Filtered scan preparation tests values per UID.
 
 `_modifier_matches(indexed_value, search_value, suffix)` has that exact argument
 order. Swapping the final two arguments changes matching results.
 
 HTTP values use `_parse_http_headval_term` and `_get_uids_for_http_headval`.
-The header name is exact; a modifier applies only to its value. Names containing
-glob metacharacters are escaped for SCAN. Values may contain additional colons.
+The header name is exact; a modifier applies only to its value. A prefix scan
+includes the name and value prefix. Glob metacharacters are escaped for SCAN.
+Values may contain additional colons.
 Header collection and its automatic additions from active YAML rules control what
 is available in the index; batching cannot recover uncollected values.
 
@@ -289,8 +297,8 @@ criteria leaf form a union. Parenthesized operands intersect normally. Positive
 criteria containing `http_headval` stay an opaque legacy leaf, evaluated against
 the original request scope with their original field order; this preserves the
 order-sensitive header fallback. Generic substring/prefix and legacy `.not`/`.nt`
-matching delegate to the existing helpers. Neither modifier scans nor large exact
-set transfers disappear just because the selected seed is smaller.
+matching delegate to the existing helpers. Substring scans and large exact set
+transfers can remain expensive with a small UID seed.
 
 `debug.planner` contains planning milliseconds (including counters), root and
 predicate estimates, anonymous predicate IDs, field names, evaluation order,
@@ -369,8 +377,9 @@ matches as described above, and unions the completed results.
 1. Seeds from supplied IP and network criteria. Multiple IP/network alternatives
    are unioned, including IP plus network; they are not a generic AND intersection.
 2. Otherwise seeks a usable exact criterion (or header-value lookup) as a seed.
-3. If no seed is found, scans a base field to collect candidate UIDs. The selected
-   criterion remains to be evaluated; collecting candidates is not matching it.
+3. If no seed is found, a prefix criterion can directly collect matching UIDs
+   from its value range. The legacy fallback for other criteria collects all
+   base-field UIDs and leaves that criterion for later evaluation.
 4. Intersects the remaining criterion values with the current candidates.
 
 `get_uids_by_criteria_scoped` starts from supplied UIDs, intersects any IP/network
@@ -513,10 +522,12 @@ asynchronous rendering.
 
 ### Remaining cost centers
 
-Generic substring/prefix searches still scan field keys and read full matching
-sets, even when the supplied UID scope is small. The current initial unscoped
-fallback also reads all sets for its base field. A narrow date scope reduces UID
-intersections but does not eliminate that key scan or bound a single set's size.
+Broad substring searches scan field keys, and prefix searches scan the matching
+key range. Both read full matching sets on the value-to-UID path. Small scopes
+with managed coverage can skip that scan for titles, HTTP servers and banners.
+The initial unscoped substring fallback can still read all sets for its base
+field. A narrow date scope reduces the intersection size without bounding a
+single set's size on the fallback path.
 Multiple OR groups or values can repeat work. Asynchronous enrichment improves
 time to first display while adding later requests; it does not eliminate total
 history/tag work.

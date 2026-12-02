@@ -154,7 +154,9 @@ Search uses existing per-value Kvrocks set counts to choose selective positive
 filters first and factors shared filters without expanding every combination.
 Counters are ordering hints, not cached results: a zero count still requires
 evaluating the predicate. No migration or index rebuild is required.
-Substring/prefix estimates remain unknown; these still scan indexed field keys.
+Substring and prefix estimates remain unknown. Prefix lookups scan only the
+matching range of field keys. Substring lookups can read values directly for
+small candidate sets on `http_title`, `http_server` and `banner`.
 The planner's performance remains experimental pending representative deployment
 benchmarks; a smaller seed does not avoid all large set reads.
 
