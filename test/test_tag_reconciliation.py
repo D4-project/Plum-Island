@@ -285,8 +285,9 @@ class RulePlanTest(unittest.TestCase):
         """Subsequent captures check the profile without traversing rule criteria."""
         rules = [("a", "http_headval:x-server.lk:plum", ["product:plum"])]
         for headers in ({}, {"x-server": False}):
-            with self.subTest(headers=headers), self.assertRaisesRegex(
-                ValueError, "Required HTTP headers"
+            with (
+                self.subTest(headers=headers),
+                self.assertRaisesRegex(ValueError, "Required HTTP headers"),
             ):
                 RulePlan(snapshot(rules, headers))
         with self.assertRaisesRegex(ValueError, "Ambiguous HTTP header"):
