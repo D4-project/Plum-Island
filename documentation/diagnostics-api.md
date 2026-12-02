@@ -24,6 +24,10 @@ The response includes:
   Kvrocks ingestion (including rule evaluation and lock waits), SQL reads/writes,
   and Meilisearch submission/status checks. Counts describe work performed in
   this tick, not SQL commits. `sql_persist` includes the commit.
+- On an empty export tick, `sql_queue_count` contains a single indexed lookup
+  for an eligible job. The tick completes with zero counters and omits the
+  `sql_load_rules` stage. A report committed after the check is eligible on
+  the next tick.
 - On submission, `read_parse` covers the archive read, port split, IP filter
   and structural validation. After Meilisearch confirms the job, `read_parse`
   covers the archive read, split and filter. The `kvrocks_ingest` timer then

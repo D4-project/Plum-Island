@@ -3088,21 +3088,20 @@ def task_export_to_dbs():
 @measured_export
 def _run_export_tick():
     """Advance one Meilisearch submission and one confirmed group at most."""
-    export_context = _build_export_context()
-    with stage("sql_queue_count"):
-        json_files_pending = (
-            db.session.query(func.count(Jobs.id))
-            .filter(
+    json_files_pending = 0
+    try:
+        with stage("sql_queue_count"):
+            queue = db.session.query(Jobs.id).filter(
                 Jobs.active == False,
                 Jobs.finished == True,
                 Jobs.exported == False,
             )
-            .scalar()
-            or 0
-        )
-    pending_task_uids = _load_pending_meili_task_uids()
+            if queue.first() is None:
+                return _export_summary(0)
+            json_files_pending = queue.with_entities(func.count(Jobs.id)).scalar()
 
-    try:
+        export_context = _build_export_context()
+        pending_task_uids = _load_pending_meili_task_uids()
         if pending_task_uids:
             summary = _resume_persisted_export(export_context, pending_task_uids)
         else:

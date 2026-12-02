@@ -112,6 +112,23 @@ class ExportPipelineTest(unittest.TestCase):
     def tick(self):
         return self.scheduler.task_export_to_dbs()
 
+    def test_idle_tick_then_arrival_and_finalization(self):
+        """A newly eligible report is picked up on the next tick."""
+        build_context = self.scheduler._build_export_context
+        self.archive(1, [443], finished=False)
+        self.assertEqual(self.tick(), self.scheduler._export_summary(0))
+        build_context.assert_not_called()
+
+        self.sql.query(self.scheduler.Jobs).filter_by(id=1).update({"finished": True})
+        self.sql.commit()
+        self.assertEqual(self.tick()["documents_submitted"], 1)
+        self.pending[1] = "succeeded"
+        self.assertEqual(self.tick()["documents_integrated"], 1)
+        self.assertEqual(self.indexed, [("01", "443")])
+        build_context.reset_mock()
+        self.assertEqual(self.tick(), self.scheduler._export_summary(0))
+        build_context.assert_not_called()
+
     def queue(self):
         jobs = (
             self.sql.query(self.scheduler.Jobs).order_by(self.scheduler.Jobs.id).all()

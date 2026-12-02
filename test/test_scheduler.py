@@ -1752,7 +1752,8 @@ class StalledJobWatchdogTest(TestCase):
     def test_export_summary_includes_pending_scanner_json_files(self):
         """Report the durable backlog separately from files read this tick."""
         session = mock.Mock()
-        session.query.return_value.filter.return_value.scalar.return_value = 7
+        queue = session.query.return_value.filter.return_value
+        queue.with_entities.return_value.scalar.return_value = 7
         with mock.patch.object(
             self.scheduler.db, "session", session
         ), mock.patch.object(
@@ -1773,27 +1774,33 @@ class StalledJobWatchdogTest(TestCase):
     def test_empty_export_tick_does_not_reset_reconciliation_idle_time(self):
         """No queued tasks or loaded jobs means no foreground ingestion lease."""
         session = mock.Mock()
-        session.query.return_value.filter.return_value.scalar.return_value = 0
+        queue = session.query.return_value.filter.return_value
+        queue.first.return_value = None
         with mock.patch.object(
             self.scheduler.db, "session", session
         ), mock.patch.object(
-            self.scheduler, "_build_export_context", return_value=mock.Mock()
-        ), mock.patch.object(
-            self.scheduler, "_load_pending_meili_task_uids", return_value=[]
-        ), mock.patch.object(
-            self.scheduler, "_load_export_job_states", return_value=[]
-        ), mock.patch(
+            self.scheduler, "_build_export_context"
+        ) as build_context, mock.patch.object(
+            self.scheduler, "_load_pending_meili_task_uids"
+        ) as pending_tasks, mock.patch.object(
+            self.scheduler, "_load_export_job_states"
+        ) as load_jobs, mock.patch(
             "app.utils.index_activity.monitor_for"
         ) as monitor:
             summary = self.scheduler.task_export_to_dbs()
+        build_context.assert_not_called()
+        pending_tasks.assert_not_called()
+        load_jobs.assert_not_called()
+        queue.with_entities.assert_not_called()
         monitor.assert_not_called()
-        self.assertEqual(summary["documents_integrated"], 0)
+        self.assertEqual(summary, self.scheduler._export_summary(0))
         session.remove.assert_called_once_with()
 
     def test_loaded_export_has_priority_even_after_empty_backlog_count(self):
         """Use the actual loaded batch so new arrivals cannot miss priority."""
         session = mock.Mock()
-        session.query.return_value.filter.return_value.scalar.return_value = 0
+        queue = session.query.return_value.filter.return_value
+        queue.with_entities.return_value.scalar.return_value = 0
         states = [{"uid": "arrived-after-count"}]
         with mock.patch.object(
             self.scheduler.db, "session", session
