@@ -13,6 +13,22 @@ New scan results use the latest saved, valid rules when Island integrates them
 into Kvrocks. The background update applies the change to historical captures.
 Incoming results keep their tags when an older update publishes its generation.
 
+Each Island process keeps compiled rules in RAM. The first ingestion after a
+restart builds the plan. Later batches reuse it. Between batches, a running
+export checks the Kvrocks revision published by the GUI or CLI. A change makes
+the next batch load the committed rules. A batch already in progress finishes
+with its original plan.
+
+At each export transition that needs rules, Island also compares the executable
+SQL fields, collected headers and configured domain suffixes. This picks up a
+committed edit even if its Kvrocks notification was lost. An unchanged import
+reuses the plan. If a new rule set is invalid, ingestion can continue with the
+last published valid rules. The scheduler skips rule preparation while a
+submitted Meilisearch task is waiting or processing.
+
+In the export timings, `sql_load_rules` includes the committed-input check.
+`prepare_rule_revision` appears when the export rebuilds its rule inputs.
+
 The Tag Rules page shows automatic progress, the processing revision, pending
 changes and errors. There are no manual update/reindex buttons. A browser is not
 required for work to start, continue or recover. CLI status is available with:

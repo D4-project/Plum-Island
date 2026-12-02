@@ -8,6 +8,15 @@ Do not add a general bypass: frozen jobs and published coverage depend on this.
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # RAM caching changes compilation frequency only. Frozen parser output,
+    # contributions and the persisted revision format remain compatible.
+    (
+        "f0d8c0342efbcd4560ce245ae6266cc559048e260d8b28891d77e26c94aa5358"
+        "0dd34bf0ea3f055f769efe0fa5c2f0c64a449e65767f3c66cdc1ebc94fbcd33a"
+    ): (
+        "a45819bf65c1334c10292103b5adf8fe9806c75e3f38ed02fa1c289211ad4946"
+        "502d749b9d26a483ffe9100ddc68fe31564608ccbbd992aacdb537802d3984aa"
+    ),
     # Adaptive live writes retain the journal format, parsed fields and rules.
     # An out-of-order replay now keeps the same date interval as the live write.
     (

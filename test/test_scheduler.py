@@ -1583,15 +1583,24 @@ class StalledJobWatchdogTest(TestCase):
 
     def _resume_export_fixture(self, context, task_uid, jobs):
         """Check status against the supplied rows and an empty successor queue."""
-        with mock.patch.object(
-            self.scheduler, "_load_export_job_states", return_value=jobs
-        ), mock.patch.object(
-            self.scheduler, "_advance_new_meili_export",
-            return_value=self.scheduler._export_summary(0),
-        ), mock.patch.object(self.scheduler, "_persist_meili_export_states"), mock.patch(
-            "app.utils.index_activity.monitor_for", return_value=None
+        with (
+            mock.patch.object(
+                self.scheduler, "_load_export_job_states", return_value=jobs
+            ),
+            mock.patch.object(
+                self.scheduler,
+                "_advance_new_meili_export",
+                return_value=self.scheduler._export_summary(0),
+            ),
+            mock.patch.object(
+                self.scheduler, "_build_export_context", return_value=context
+            ),
+            mock.patch.object(self.scheduler, "_persist_meili_export_states"),
+            mock.patch("app.utils.index_activity.monitor_for", return_value=None),
         ):
-            return self.scheduler._resume_persisted_export(context, [task_uid])
+            return self.scheduler._resume_persisted_export(
+                context.meili_idx, [task_uid]
+            )
 
     def test_persisted_pending_task_never_writes_kvrocks(self):
         """Queued task remains attached to job without Kvrocks mutation."""
@@ -1919,6 +1928,7 @@ class StalledJobWatchdogTest(TestCase):
             context.kvrocks_idx,
             sources,
             live_snapshot=context.live_rule_snapshot,
+            desired_revision=None,
             on_batch=self.scheduler.record_ingest_batch,
         )
         extract.assert_not_called()

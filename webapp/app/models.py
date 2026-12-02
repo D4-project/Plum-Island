@@ -844,10 +844,10 @@ def headers_required_by_tag_rules(rules):
 
 def ensure_rule_required_headers(session, compiled_rules=None, commit=True):
     """Ensure headers referenced by active tag rules are indexed."""
-    active_rules = session.query(TagRules).filter(TagRules.active == True).all()
     if compiled_rules is None:
         from .utils.tagrules import compile_tag_rule_records
 
+        active_rules = session.query(TagRules).filter(TagRules.active == True).all()
         compiled_rules = compile_tag_rule_records(active_rules)
     required = headers_required_by_tag_rules(compiled_rules)
     summary = {

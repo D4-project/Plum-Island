@@ -4,8 +4,10 @@ import json
 import logging
 import os
 import time
+from collections import OrderedDict
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 try:
@@ -318,12 +320,41 @@ def _source_groups(sources):
         yield group
 
 
+class IngestionPlans:
+    """Keep live and published plans in RAM. Historical plans have a different baseline."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._plans = OrderedDict()
+
+    def get(self, snapshot):
+        """Compile once, also remembering a rejected revision until it changes."""
+        revision = snapshot["revision"]
+        with self._lock:
+            if revision not in self._plans:
+                try:
+                    entry = RulePlan(snapshot)
+                except ValueError as error:
+                    entry = str(error)
+                self._plans[revision] = entry
+                if len(self._plans) > 2:
+                    self._plans.popitem(last=False)
+            self._plans.move_to_end(revision)
+            entry = self._plans[revision]
+        if isinstance(entry, str):
+            raise ValueError(entry)
+        return entry
+
+
+_ingestion_plans = IngestionPlans()
+
+
 def _ingestion_plan(raw, fallback_snapshot, live_snapshot):
     """Prefer live rules while keeping an invalid update out of ingestion."""
     published = read_json(raw, "published", fallback_snapshot)
     snapshot = live_snapshot or published
     try:
-        plan = RulePlan(snapshot)
+        plan = _ingestion_plans.get(snapshot)
     except ValueError:
         if snapshot == published:
             raise
@@ -331,7 +362,7 @@ def _ingestion_plan(raw, fallback_snapshot, live_snapshot):
             "New detection rules are invalid; continuing ingestion with published rules",
             exc_info=True,
         )
-        return RulePlan(published), False, False
+        return _ingestion_plans.get(published), False, False
     return (
         plan,
         snapshot["revision"] != published["revision"],
@@ -432,11 +463,15 @@ def _ingest_batch(raw, generation, snapshot, batch, rule_drift, journal_live_rul
     pipe.execute()
 
 
-def ingest_indexer_sources(indexer, sources, *, live_snapshot=None, on_batch=None):
+def ingest_indexer_sources(
+    indexer, sources, *, live_snapshot=None, desired_revision=None, on_batch=None
+):
     """Use the managed writer when enabled; leave legacy adapters unchanged."""
     if getattr(indexer, "accepts_source_documents", False) is not True:
         return False
-    desired = read_json(indexer.raw, "desired") or live_snapshot
+    desired = live_snapshot
+    if desired is None or desired_revision != desired["revision"]:
+        desired = read_json(indexer.raw, "desired") or live_snapshot
     if desired is None:
         return False
     ingest_sources(

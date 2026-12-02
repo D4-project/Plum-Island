@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -43,6 +44,7 @@ class ExportPipelineTest(unittest.TestCase):
         )
         stack.enter_context(patch.object(self.scheduler, "MEILI_EXPORT_BATCH_SIZE", 3))
         self.meili = Mock()
+        stack.enter_context(patch.dict(self.scheduler.db.app.config, MEILI_IDX=self.meili))
         self.pending = {}
         self.posts = []
         self.meili.add_documents.side_effect = self.accept
@@ -122,6 +124,9 @@ class ExportPipelineTest(unittest.TestCase):
         self.sql.query(self.scheduler.Jobs).filter_by(id=1).update({"finished": True})
         self.sql.commit()
         self.assertEqual(self.tick()["documents_submitted"], 1)
+        build_context.reset_mock()
+        self.assertEqual(self.tick()["meili_tasks_pending"], 1)
+        build_context.assert_not_called()
         self.pending[1] = "succeeded"
         self.assertEqual(self.tick()["documents_integrated"], 1)
         self.assertEqual(self.indexed, [("01", "443")])
@@ -145,6 +150,96 @@ class ExportPipelineTest(unittest.TestCase):
         ]
         self.sql.remove()
         return result
+
+    def test_rule_cache_tracks_committed_edits_without_notification(self):
+        """A separate SQL writer can change rules even when Kvrocks notification fails."""
+        cache = self.scheduler.ExportRuleCache()
+        config = {"TLDADD": []}
+        model = self.scheduler.TagRules
+        self.sql.add(
+            model(
+                uuid="one",
+                name="One",
+                description="",
+                query="port:22",
+                tags="proto:ssh",
+            )
+        )
+        self.sql.commit()
+
+        def load():
+            try:
+                return cache.get(self.sql, config)[0]
+            finally:
+                self.sql.remove()
+
+        with patch.object(
+            self.scheduler,
+            "compile_tag_rule_records",
+            wraps=self.scheduler.compile_tag_rule_records,
+        ) as compile_rules:
+            initial = load()
+            for _ in range(100):
+                self.assertIs(load(), initial)
+            self.assertEqual(compile_rules.call_count, 1)
+            with self.sql.session_factory() as writer:
+                row = writer.query(model).one()
+                row.query = "port:2222"
+                writer.flush()
+                self.assertIs(load(), initial)
+                writer.commit()
+            edited = load()
+            self.assertEqual(edited["rules"]["one"]["query"], "port:2222")
+            self.assertEqual(initial["rules"]["one"]["query"], "port:22")
+            self.assertEqual(compile_rules.call_count, 2)
+            self.sql.query(model).update({"name": "Renamed"})
+            self.sql.commit()
+            self.assertIs(load(), edited)
+            self.sql.query(model).update({"active": False})
+            self.sql.commit()
+            self.assertEqual(load()["rules"], {})
+            self.sql.query(model).update({"active": True})
+            self.sql.commit()
+            self.assertEqual(load()["revision"], edited["revision"])
+            self.sql.add(
+                self.scheduler.CollectedHeaders(
+                    header_name="x-test", collect_value=True
+                )
+            )
+            self.sql.commit()
+            self.assertIn("x-test", load()["parser"]["HTTP_HEADER_COLLECTION"])
+            config["TLDADD"].append("local")
+            self.assertEqual(load()["parser"]["TLDADD"], ["local"])
+            self.sql.query(model).delete()
+            self.sql.commit()
+            self.assertEqual(load()["rules"], {})
+
+    def test_committed_revision_switches_between_ingestion_batches(self):
+        """A long finalization can observe a rule edit from a separate process."""
+        backend = Mock(accepts_source_documents=True)
+        backend.raw.get.return_value = "old"
+        context = self.scheduler.ExportContext(
+            self.meili, backend, "", {}, [], {"revision": "old"}
+        )
+        changed = replace(context, live_rule_snapshot={"revision": "new"})
+        self.scheduler._build_export_context.return_value = changed
+        revisions = []
+
+        def ingest(_index, _docs, live_snapshot, **_kwargs):
+            revisions.append(live_snapshot["revision"])
+            backend.raw.get.return_value = "new"
+            return True
+
+        self.writer.side_effect = ingest
+        jobs = [{"id": 1, "uid": "a", "total": 7, "submitted": 7}]
+        with patch.object(
+            self.scheduler, "_load_job_export_documents", return_value=[{}] * 7
+        ):
+            self.assertEqual(
+                self.scheduler._finalize_ready_export_jobs(jobs, context), (7, 1)
+            )
+        self.assertEqual(revisions, ["old", "new", "new"])
+        self.scheduler._build_export_context.assert_called_once_with()
 
     def test_partial_report_keeps_order_across_overlap_and_crash(self):
         self.archive(1, [80], finished=False)

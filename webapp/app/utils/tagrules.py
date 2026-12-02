@@ -5,6 +5,9 @@ Helpers for YAML-backed search tag rules.
 import ipaddress
 import logging
 import re
+from copy import deepcopy
+from functools import lru_cache
+from threading import RLock
 from uuid import UUID
 
 import yaml
@@ -187,22 +190,34 @@ def validate_search_query(query, *, for_tag_rule=False):
     return map_criteria(criteria_groups, lowercase_dict)
 
 
-def compile_tag_rule_definition(name, description, query, tags):
-    """
-    Compile one normalized tag rule to an in-memory structure.
-    """
+_criteria_lock = RLock()
+
+
+@lru_cache(maxsize=4096)
+def _compiled_criteria(query):
+    """Share the parser work between header collection and rule evaluation."""
     criteria = validate_search_query(query, for_tag_rule=True)
+    uses_body = any(
+        field.removeprefix("!").partition(".")[0] == "nse_body"
+        for group in iter_criteria(criteria)
+        for field in group
+    )
+    return criteria, uses_body
+
+
+def compile_tag_rule_definition(name, description, query, tags):
+    """Compile one rule. Legacy consumers own their mutable criteria lists."""
+    with _criteria_lock:
+        criteria, uses_body = _compiled_criteria(query)
     return {
         "name": str(name or description or "").strip(),
         "description": str(description or "").strip(),
         "query": str(query or "").strip(),
         "tags": normalize_tags(tags),
-        "criteria_groups": criteria,
-        "uses_nse_body": any(
-            field.removeprefix("!").partition(".")[0] == "nse_body"
-            for group in iter_criteria(criteria)
-            for field in group
+        "criteria_groups": (
+            criteria if isinstance(criteria, Expression) else deepcopy(criteria)
         ),
+        "uses_nse_body": uses_body,
     }
 
 

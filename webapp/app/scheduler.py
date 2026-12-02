@@ -58,7 +58,11 @@ from .utils.domains import is_hostname_syntax
 from .utils.kvrocks import KVrocksIndexer
 from .utils.index_activity import prioritized_read as pinned_read, prioritized_ingestion
 from .utils.index_generations import file_lock
-from .utils.index_reconciliation import ingest_indexer_sources, state_directory
+from .utils.index_reconciliation import (
+    DESIRED_REVISION,
+    ingest_indexer_sources,
+    state_directory,
+)
 from .utils.index_supervisor import IndexSupervisor
 from .utils.export_telemetry import measured, measured_export, stage, progress, record_ingest_batch
 from .utils.result_parser import is_external_ip, parse_json, prepare_kvrocks_document
@@ -2705,6 +2709,7 @@ def _finalize_ready_export_jobs(job_states, export_context):
     """Write Kvrocks only for jobs whose complete Meili input has succeeded."""
     documents_exported = 0
     jobs_exported = 0
+    revision = (export_context.live_rule_snapshot or {}).get("revision")
     progress(jobs_in_group=len(job_states))
     for job_state in job_states:
         progress(job_id=job_state["id"])
@@ -2728,10 +2733,17 @@ def _finalize_ready_export_jobs(job_states, export_context):
             with stage(
                 "kvrocks_ingest", job_id=job_state["id"], document_offset=offset
             ):
+                # Sample the signal before reading SQL. A commit during preparation
+                # is picked up at the next batch boundary.
+                notified = _notified_rule_revision(export_context.kvrocks_idx)
+                if notified is not None and notified != revision:
+                    export_context = _build_export_context()
+                    revision = notified
                 managed = ingest_indexer_sources(
                     export_context.kvrocks_idx,
                     batch,
                     live_snapshot=export_context.live_rule_snapshot,
+                    desired_revision=notified,
                     on_batch=record_ingest_batch,
                 )
                 if not managed:
@@ -2815,28 +2827,67 @@ def _export_summary(
     return summary
 
 
+class ExportRuleCache:
+    """One process-local export rule set, independent of SQL sessions and clients."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inputs = None
+        self._result = None
+
+    def get(self, session, config):
+        """Check committed inputs once per useful tick, even if a notification was lost."""
+        with self._lock:
+            rules = (
+                session.query(
+                    TagRules.uuid, TagRules.query, TagRules.tags, TagRules.active
+                )
+                .filter(TagRules.active.is_(True))
+                .order_by(TagRules.id)
+                .all()
+            )
+            header_query = session.query(
+                CollectedHeaders.header_name, CollectedHeaders.collect_value
+            ).order_by(CollectedHeaders.header_name)
+            headers = header_query.all()
+            tlds = tuple(sorted(config.get("TLDADD", ())))
+            if self._inputs == (rules, headers, tlds):
+                return self._result
+
+            with stage("prepare_rule_revision"):
+                compiled = compile_tag_rule_records(rules)
+                ensure_default_collected_headers(session)
+                ensure_rule_required_headers(session, compiled_rules=compiled)
+                headers = header_query.all()
+                snapshot = rule_snapshot(rules, {"TLDADD": tlds}, headers)
+                self._inputs = (rules, headers, tlds)
+                self._result = (snapshot, compiled)
+            return self._result
+
+
+_export_rules = ExportRuleCache()
+
+
+def _notified_rule_revision(indexer):
+    """Read the small cross-process signal published by GUI and CLI commits."""
+    if getattr(indexer, "accepts_source_documents", False) is True:
+        return indexer.raw.get(DESIRED_REVISION)
+    return None
+
+
 @measured("sql_load_rules")
 def _build_export_context():
-    """Load immutable config and parser state for one export transition."""
-    meili_idx = db.app.config.get("MEILI_IDX")
-    kvrocks_idx = db.app.config.get("KVROCKS_IDX")
-    parser_config = dict(db.app.config)
-    ensure_default_collected_headers(db.session)
-    ensure_rule_required_headers(db.session)
-    rules = db.session.query(TagRules).filter(TagRules.active == True).all()
-    headers = db.session.query(CollectedHeaders).all()
-    parser_config["HTTP_HEADER_COLLECTION"] = {
-        str(row.header_name or "").strip().lower(): bool(row.collect_value)
-        for row in headers
-        if str(row.header_name or "").strip()
-    }
+    """Pin one committed rule set for this transition, including CLI changes."""
+    config = db.app.config
+    snapshot, compiled = _export_rules.get(db.session, config)
+    db.session.remove()
     return ExportContext(
-        meili_idx=meili_idx,
-        kvrocks_idx=kvrocks_idx,
-        input_dir=os.path.expanduser(db.app.config.get("JSON_FOLDER")),
-        parser_config=parser_config,
-        active_tag_rules=compile_tag_rule_records(rules),
-        live_rule_snapshot=rule_snapshot(rules, parser_config, headers),
+        meili_idx=config.get("MEILI_IDX"),
+        kvrocks_idx=config.get("KVROCKS_IDX"),
+        input_dir=os.path.expanduser(config["JSON_FOLDER"]),
+        parser_config=snapshot["parser"],
+        active_tag_rules=compiled,
+        live_rule_snapshot=snapshot,
     )
 
 
@@ -2861,12 +2912,12 @@ def _load_pending_meili_task_uids():
 
 
 @prioritized_ingestion
-def _resume_persisted_export(export_context, pending_task_uids):
+def _resume_persisted_export(meili_idx, pending_task_uids):
     """Submit at most one successor after Meili success, then finish the oldest."""
     task_uid = pending_task_uids[0]
     jobs = _load_export_job_states(task_uid)
     with stage("meili_task_check", task_uid=task_uid):
-        task = export_context.meili_idx.get_task(task_uid)
+        task = meili_idx.get_task(task_uid)
     status = str(task.status).lower()
     if status in ("enqueued", "processing"):
         logger.info("Meilisearch export task %s remains %s", task_uid, status)
@@ -2888,6 +2939,7 @@ def _resume_persisted_export(export_context, pending_task_uids):
         )
         return _export_summary(len(jobs), errors=1)
 
+    export_context = _build_export_context()
     ready, partial = [], []
     for job in jobs:
         if job["submitted"] == job["total"]:
@@ -3100,12 +3152,13 @@ def _run_export_tick():
                 return _export_summary(0)
             json_files_pending = queue.with_entities(func.count(Jobs.id)).scalar()
 
-        export_context = _build_export_context()
         pending_task_uids = _load_pending_meili_task_uids()
         if pending_task_uids:
-            summary = _resume_persisted_export(export_context, pending_task_uids)
+            summary = _resume_persisted_export(
+                db.app.config["MEILI_IDX"], pending_task_uids
+            )
         else:
-            summary = _advance_new_meili_export(export_context)
+            summary = _advance_new_meili_export(_build_export_context())
         summary["scanner_json_files_pending"] = json_files_pending
         return summary
     except (MeilisearchError, MeiliExportTaskError, HTTPError, RedisError) as error:

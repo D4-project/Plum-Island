@@ -1,6 +1,7 @@
 """Frozen rule planning, dependency removal and truthful coverage checks."""
 
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import os
 import time
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app.utils.tag_reconciliation import RulePlan, fingerprint, rule_snapshot
+from app.utils import index_reconciliation
 from app.utils.index_reconciliation import ReconciliationWorker, coverage_profile
 from app.utils.index_supervisor import IndexSupervisor
 
@@ -28,6 +30,64 @@ def snapshot(rules, headers=None):
 
 class RulePlanTest(unittest.TestCase):
     """Changing one rule must not destroy other producers or invent matches."""
+
+    def test_ingestion_plan_compiles_once_per_revision_across_threads(self):
+        """Parallel batches share one plan and a fresh cache starts cold."""
+        state = snapshot([("one", "port:22", ["proto:ssh"])])
+        plans = index_reconciliation.IngestionPlans()
+        with patch.object(index_reconciliation, "RulePlan", wraps=RulePlan) as build:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(plans.get, [state] * 100))
+            self.assertTrue(all(plan is results[0] for plan in results))
+            self.assertEqual(build.call_count, 1)
+            changed = snapshot([("one", "port:443", ["proto:tls"])])
+            self.assertEqual(
+                plans.get(changed).evaluate({"port": ["443"]}),
+                (["proto:tls"], {"one": ["proto:tls"]}),
+            )
+            self.assertEqual(
+                results[0].evaluate({"port": ["22"]}),
+                (["proto:ssh"], {"one": ["proto:ssh"]}),
+            )
+            self.assertEqual(build.call_count, 2)
+            self.assertIsNot(
+                index_reconciliation.IngestionPlans().get(state), results[0]
+            )
+            self.assertEqual(build.call_count, 3)
+
+    def test_cached_live_plan_preserves_fallback_and_cutover(self):
+        """Recheck publication and drift even when the compiled plan is reused."""
+        # pylint: disable=protected-access
+        published = snapshot([("one", "port:22", ["proto:ssh"])])
+        live = snapshot([("two", "port:443", ["proto:tls"])])
+        invalid = snapshot([("loop", "tag:proto:ssh", ["proto:ssh"])])
+        raw = Mock()
+        with (
+            patch.object(
+                index_reconciliation,
+                "_ingestion_plans",
+                index_reconciliation.IngestionPlans(),
+            ),
+            patch.object(index_reconciliation, "read_json") as read,
+        ):
+            read.return_value = published
+            with self.assertLogs(index_reconciliation.logger, level="WARNING"):
+                fallback, drift, journal = index_reconciliation._ingestion_plan(
+                    raw, published, invalid
+                )
+            self.assertEqual(
+                (fallback.snapshot, drift, journal), (published, False, False)
+            )
+            plan, drift, journal = index_reconciliation._ingestion_plan(
+                raw, published, live
+            )
+            self.assertEqual((drift, journal), (True, True))
+            read.return_value = live
+            updated, drift, journal = index_reconciliation._ingestion_plan(
+                raw, published, live
+            )
+            self.assertIs(updated, plan)
+            self.assertEqual((drift, journal), (False, True))
 
     def test_unchanged_negative_rules_are_not_evaluated(self):
         """Unchanged negative rules are not evaluated."""
