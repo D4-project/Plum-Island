@@ -854,10 +854,10 @@ or remove it with the original capture.
 the newest PTR timestamp for an IP, then matches the candidate UIDs on that IP.
 Small scopes read PTR evidence directly. Broad prefix queries seek a literal
 prefix in the PTR reverse index. Broad substring queries scan PTR name keys.
-The IP overview reads its PTR history from the Kvrocks IP timeline. Search
-rows read PTRs from the newest eligible UID in the search window, using the
-timestamped names in `ptr_seen:<uid>`. Both displays depend on PTR coverage
-from ingestion or source reconciliation.
+The IP overview reads PTR history from the Kvrocks IP timeline. Search rows
+use a batched lookup of the latest names on that same timeline. Both displays
+pick the first name alphabetically when the latest timestamp is shared, and
+depend on PTR coverage from ingestion or source reconciliation.
 
 ## Required change workflow and verification
 

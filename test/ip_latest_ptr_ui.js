@@ -53,5 +53,33 @@ async function render(data) {
     assert.equal(details.children[1].children[1].textContent, 'old.example.org · 1970-01-01 00:00:10 UTC');
     const empty = await render({ptr: null, labels: []});
     assert.equal(empty.container.hidden, true);
-    console.log('PTR header and labels are rendered as text');
+
+    for (const dir of ['', 'themes/plum']) {
+        const template = fs.readFileSync(
+            path.join(__dirname, '../webapp/app/templates', dir, 'search_kvrocks.html'),
+            'utf8'
+        );
+        const start = template.indexOf('function renderIpRequestedHostnames(');
+        const end = template.indexOf('function updateIpTimestamps(', start);
+        assert(start >= 0 && end > start);
+        const badges = [];
+        const target = {
+            replaceChildren() { badges.length = 0; },
+            appendChild(badge) { badges.push(badge); }
+        };
+        const context = {
+            document: {querySelector: () => target, createElement: () => ({})},
+            CSS: {escape: value => value},
+            window: {fitSearchBadgeRow() {}},
+            updateSearchIpTagsVisibility() {}
+        };
+        vm.runInNewContext(template.slice(start, end), context);
+        context.renderIpRequestedHostnames(
+            '8.8.8.8', ['app.example.org', 'mail.example.org'], ['mail.example.org']
+        );
+        assert.deepEqual(badges.map(badge => badge.textContent), ['mail.example.org', 'app.example.org']);
+        assert.match(badges[0].className, /search-ip-ptr-hostname/);
+        assert.match(badges[1].className, /search-ip-requested-hostname/);
+    }
+    console.log('PTR header and first search badge are rendered as text');
 })().catch(error => { console.error(error); process.exitCode = 1; });

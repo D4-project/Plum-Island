@@ -339,9 +339,11 @@ across the IP's retained history, using the observation time. All names at the
 latest time qualify. An observation without a PTR leaves this history intact.
 
 Open the IP overview to see the latest PTR and expand its history with the
-last observation date of each distinct name. Search rows show indexed PTRs
-from the newest eligible capture in the search window. Historical scans gain these
-filters through automatic source reconciliation from retained Meili documents.
+last observation date of each distinct name. Search rows show the same latest
+PTR before the requested FQDNs, regardless of the search window. Both displays
+pick the first name alphabetically when the newest observation time is shared.
+Historical scans gain these filters through automatic source reconciliation
+from retained Meili documents.
 PTR values overwritten before this index existed can only be recovered from
 older raw reports.
 

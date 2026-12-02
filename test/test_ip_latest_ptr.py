@@ -82,8 +82,8 @@ class LatestPtrTest(TestCase):
         self.assertIn(response.status_code, (302, 403))
         self.indexer.assert_not_called()
 
-    def test_search_rows_read_ptrs_from_newest_eligible_capture(self):
-        """Keep the search window and exclude older PTRs attached to the same UID."""
+    def test_search_rows_share_the_latest_ptr_with_the_ip_header(self):
+        """Use the host timeline even for older searches or new scans with no PTR."""
         self.store.data.update(
             {
                 "ip:8.8.8.8": {"old", "new"},
@@ -91,21 +91,18 @@ class LatestPtrTest(TestCase):
                 "doc:old": {"first_seen": "100", "last_seen": "120"},
                 "doc:new": {"first_seen": "200", "last_seen": "250"},
                 "doc:no-ptr": {"first_seen": "210", "last_seen": "250"},
-                "ptr_seen:old": {"first.example.org": "120"},
-                "ptr_seen:new": {
-                    "second.example.org": "210",
-                    "z.example.org": "250",
-                    "a.example.org": "250",
+                "ip_ptr_seen:8.8.8.8": {
+                    "old|first.example.org": 120,
+                    "new|z.example.org": 210,
+                    "new|a.example.org": 210,
                 },
-                "ptr_seen:no-ptr": {"previous.example.org": "210"},
                 "tags:new": {"proto:http"},
                 "fqdn_requesteds:new": {"requested.example.org"},
             }
         )
-        for end, expected in (
-            (300, ["a.example.org", "z.example.org"]),
-            (175, ["first.example.org"]),
-        ):
+        header = self.http.get("/ip/8.8.8.8/ptr").json
+        self.assertEqual(header["ptr"], "a.example.org")
+        for end in (300, 175):
             with self.subTest(end=end):
                 response = self.http.post(
                     "/kvsearchview/tags",
@@ -114,20 +111,20 @@ class LatestPtrTest(TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(
                     response.json["ptr_hostnames_by_ip"],
-                    {"8.8.8.8": expected, "1.1.1.1": []},
+                    {"8.8.8.8": [header["ptr"]], "1.1.1.1": []},
                 )
-                if end == 300:
-                    self.assertEqual(
-                        response.json["tags_by_ip"]["8.8.8.8"], ["proto:http"]
-                    )
-                    self.assertEqual(
-                        response.json["requested_hostnames_by_ip"]["8.8.8.8"],
-                        ["requested.example.org"],
-                    )
+                self.assertEqual(
+                    response.json["tags_by_ip"]["8.8.8.8"],
+                    ["proto:http"] if end == 300 else [],
+                )
+                self.assertEqual(
+                    response.json["requested_hostnames_by_ip"]["8.8.8.8"],
+                    ["requested.example.org"] if end == 300 else [],
+                )
 
     @skipUnless(shutil.which("node"), "Node.js required for PTR header checks")
-    def test_header_rendering(self):
-        """Keep the header connected in both themes and render names as text."""
+    def test_ptr_rendering(self):
+        """Keep both themes connected and render the PTR ahead of requested names."""
         subprocess.run(
             [shutil.which("node"), str(ROOT / "test/ip_latest_ptr_ui.js")],
             check=True,

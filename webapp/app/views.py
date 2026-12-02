@@ -96,7 +96,7 @@ from .utils.index_reconciliation import reconciliation_status
 from .utils.index_retry import transient_error
 from .utils.ip_links import port_web_scheme
 from .utils.scanner_reports import display_scripts
-from .utils.ptr_index import read_ptr_history
+from .utils.ptr_index import read_latest_ptrs, read_ptr_history
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
 from .utils.search_debug import profile_search_page
 from .utils.search_query import (
@@ -2399,7 +2399,7 @@ class KVSearchView(BaseView):
         """
         Return tags, requested hostnames and PTRs for a bounded batch of IPs.
 
-        Read enrichment from Kvrocks within the requested search time range.
+        Scope tags and requested hostnames by date. Read each IP's latest PTR.
         """
         payload = request.get_json(silent=True) or {}
         raw_ips = payload.get("ips")
@@ -2436,11 +2436,14 @@ class KVSearchView(BaseView):
             ip: sorted(set(uids or [])) for ip, uids in zip(ips, ip_pipeline.execute())
         }
         all_uids = sorted({uid for uids in ip_uids.values() for uid in uids})
+        latest_ptrs = read_latest_ptrs(indexer.r, ips)
+        ptr_hostnames_by_ip = {ip: sorted(latest_ptrs.get(ip, ()))[:1] for ip in ips}
         if not all_uids:
             return jsonify(
                 {
                     "tags_by_ip": {ip: [] for ip in ips},
                     "requested_hostnames_by_ip": {ip: [] for ip in ips},
+                    "ptr_hostnames_by_ip": ptr_hostnames_by_ip,
                 }
             )
 
@@ -2472,9 +2475,7 @@ class KVSearchView(BaseView):
         hostnames_by_uid = dict(zip(eligible_list, hostname_pipeline.execute()))
         tags_by_ip = {}
         requested_hostnames_by_ip = {}
-        ptr_hostnames_by_ip = {ip: [] for ip in ips}
         timestamps_by_ip = {}
-        newest_uid_by_ip = {}
         for ip in ips:
             tags = []
             requested_hostnames = set()
@@ -2493,9 +2494,6 @@ class KVSearchView(BaseView):
                     first_seen_values.append(first_seen)
                 if last_seen is not None:
                     last_seen_values.append(last_seen)
-                    current_newest = newest_uid_by_ip.get(ip)
-                    if current_newest is None or last_seen > current_newest[0]:
-                        newest_uid_by_ip[ip] = (last_seen, uid)
             tags_by_ip[ip] = sorted(normalize_tags(tags), key=str.lower)
             requested_hostnames_by_ip[ip] = sorted(
                 {
@@ -2509,18 +2507,6 @@ class KVSearchView(BaseView):
                 "max_seen": max(last_seen_values) if last_seen_values else None,
             }
 
-        # A UID can retain PTRs from older captures. Show names from the
-        # latest capture of the selected UID, as for the other row metadata.
-        if newest_uid_by_ip:
-            ptr_pipeline = indexer.r.pipeline(transaction=False)
-            for _, uid in newest_uid_by_ip.values():
-                ptr_pipeline.hgetall(f"ptr_seen:{uid}")
-            for (ip, (last_seen, _)), history in zip(
-                newest_uid_by_ip.items(), ptr_pipeline.execute()
-            ):
-                ptr_hostnames_by_ip[ip] = sorted(
-                    name for name, seen in history.items() if int(seen) == last_seen
-                )
         response = {
             "tags_by_ip": tags_by_ip,
             "timestamps_by_ip": timestamps_by_ip,
