@@ -1,155 +1,133 @@
-"""Verify latest PTR selection and classification in the IP header."""
+"""Verify GUI PTR reads against the Kvrocks index and route permissions."""
 
-import ast
 from pathlib import Path
 import shutil
 import subprocess
-from types import SimpleNamespace
 from unittest import TestCase, skipUnless
-from unittest.mock import Mock
 from unittest.mock import patch
 
-from flask import Flask, jsonify
-from ptrclassify import PTRClassifier
+from app import app, appbuilder
+from app.utils.kvrocks import KVrocksIndexer
+from app.views import IPDetailView
+from test.test_ptr_search import PtrStore
 
 ROOT = Path(__file__).resolve().parents[1]
+PTR = "188.147.228.101.nat.umts.dynamic.t-mobile.pl"
 
 
 class LatestPtrTest(TestCase):
-    """Run the endpoint with deterministic history and real classifier rules."""
+    """Exercise both PTR displays with a real indexer and isolated storage."""
 
     def setUp(self):
-        tree = ast.parse((ROOT / "webapp/app/views.py").read_text())
-        view = next(
-            item
-            for item in tree.body
-            if isinstance(item, ast.ClassDef) and item.name == "IPDetailView"
+        """Keep the view's backend reads local and verify its source choice."""
+        self.store = PtrStore()
+        indexer = KVrocksIndexer.__new__(KVrocksIndexer)
+        indexer.r = self.store
+        self.access = self.enterContext(
+            patch.object(appbuilder.sm, "has_access", return_value=True)
         )
-        view.bases = []
-        view.body = [
-            item
-            for item in view.body
-            if isinstance(item, ast.FunctionDef)
-            and item.name in {"latest_ptr", "_extract_hostname_details"}
-        ]
-        for item in view.body:
-            if item.name == "latest_ptr":
-                item.decorator_list = []
-        self.timestamps = {
-            "new": {"last_seen": 30},
-            "old": {"last_seen": 20},
-            "earliest": {"last_seen": 10},
-            "min_seen": 10,
-            "max_seen": 30,
-        }
-        self.documents = {
-            "new": {
-                "id": "new",
-                "body": {"hostnames": [{"type": "user", "name": "x.test"}]},
-            },
-            "old": {
-                "id": "old",
-                "body": {
-                    "hostnames": [
-                        {
-                            "type": "PTR",
-                            "name": "188.147.228.101.nat.umts.dynamic.t-mobile.pl.",
-                        }
-                    ]
-                },
-            },
-            "earliest": {
-                "id": "earliest",
-                "body": {"hostnames": [{"type": "PTR", "name": "older.test"}]},
-            },
-        }
-        self.index = Mock()
-        self.index.get_documents.side_effect = lambda query: SimpleNamespace(
-            results=[
-                self.documents[uid]
-                for uid in reversed(query["ids"])
-                if uid in self.documents
-            ]
-        )
-        namespace = {
-            "is_valid_ip": lambda ip: ip in {"8.8.8.8", "2001:4860:4860::8888"},
-            "jsonify": jsonify,
-            "KVrocksIndexer": lambda *_args: SimpleNamespace(
-                get_timestamp_for_ip=lambda _ip: self.timestamps
-            ),
-            "db": SimpleNamespace(
-                app=SimpleNamespace(config={"KVROCKS_HOST": "", "KVROCKS_PORT": 0})
-            ),
-            "client": SimpleNamespace(index=lambda _name: self.index),
-            "BATCH_SIZE": 2,
-            "ptr_classifier": PTRClassifier(),
-        }
-        module = ast.fix_missing_locations(ast.Module(body=[view], type_ignores=[]))
-        exec(compile(module, "<PTR test>", "exec"), namespace)
-        self.view = namespace["IPDetailView"]()
-        self.app = Flask(__name__)
-
-    def test_latest_ptr_across_ip_history_and_unordered_backend_results(self):
-        with self.app.test_request_context():
-            data = self.view.latest_ptr("8.8.8.8").get_json()
-        self.assertEqual(data["ptr"], "188.147.228.101.nat.umts.dynamic.t-mobile.pl.")
-        self.assertIn('ptrclassify:allocation="dynamic"', data["labels"])
-        self.assertIn('ptrclassify:access="mobile"', data["labels"])
-        self.assertEqual(self.index.get_documents.call_count, 1)
-
-    def test_older_ptr_and_missing_observations(self):
-        del self.documents["old"]
-        with self.app.test_request_context():
-            data = self.view.latest_ptr("2001:4860:4860::8888").get_json()
-        self.assertEqual(data["ptr"], "older.test")
-        self.assertEqual(self.index.get_documents.call_count, 2)
-
-    def test_no_ptr_and_invalid_address(self):
-        self.documents["old"]["body"]["hostnames"] = []
-        self.documents["earliest"]["body"]["hostnames"] = []
-        with self.app.test_request_context():
-            self.assertEqual(
-                self.view.latest_ptr("8.8.8.8").get_json(), {"ptr": None, "labels": []}
+        self.indexer = self.enterContext(
+            patch(
+                "app.views.KVrocksIndexer", wraps=KVrocksIndexer, return_value=indexer
             )
-            response, status = self.view.latest_ptr("bad")
-        self.assertEqual(status, 400)
-        self.assertEqual(response.get_json()["error"], "Invalid IP")
+        )
+        self.meili = self.enterContext(patch("app.views.client.index"))
+        self.addCleanup(self.meili.assert_not_called)
+        self.enterContext(patch("app.utils.index_activity.foreground_activity"))
+        self.http = app.test_client()
+
+    def test_registered_route_returns_labels_and_history(self):
+        """Return historical names and the latest ties from the IP timeline."""
+        self.store.data["ip_ptr_seen:8.8.8.8"] = {
+            "old|older.test": 20,
+            "new|second.test": 30,
+            f"new|{PTR}": 30,
+        }
+        response = self.http.get("/ip/8.8.8.8/ptr")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["ptr"], PTR)
+        self.assertEqual(response.json["last_seen"], 30)
+        self.assertEqual(response.json["latest"], [PTR, "second.test"])
+        self.assertEqual(
+            response.json["records"][-1], {"name": "older.test", "last_seen": 20}
+        )
+        self.assertIn('ptrclassify:allocation="dynamic"', response.json["labels"])
+        self.assertIn('ptrclassify:access="mobile"', response.json["labels"])
 
     def test_unclassified_ptr_still_appears(self):
-        self.documents["old"]["body"]["hostnames"] = [
-            {"type": "PTR", "name": "example.invalid"}
-        ]
-        with self.app.test_request_context():
-            data = self.view.latest_ptr("8.8.8.8").get_json()
-        self.assertEqual(data, {"ptr": "example.invalid", "labels": []})
+        """A PTR with no classifier labels remains visible."""
+        self.store.data["ip_ptr_seen:2001:4860:4860::8888"] = {
+            "one|example.invalid": 50
+        }
+        response = self.http.get("/ip/2001:4860:4860::8888/ptr")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["ptr"], "example.invalid")
+        self.assertEqual(response.json["labels"], [])
+
+    def test_empty_timeline_and_invalid_address(self):
+        """Return an empty header while data awaits PTR reconciliation."""
+        self.store.data["ip:8.8.8.8"] = {"legacy"}
+        self.assertEqual(
+            self.http.get("/ip/8.8.8.8/ptr").json, {"ptr": None, "labels": []}
+        )
+        response = self.http.get("/ip/bad/ptr")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json["error"], "Invalid IP")
 
     def test_registered_route_reuses_detail_permission(self):
-        from app import app, appbuilder
-        from app.views import IPDetailView
-
+        """An unauthorized request never reaches a search backend."""
         self.assertEqual(IPDetailView.latest_ptr._permission_name, "detail")
-        with patch.object(appbuilder.sm, "has_access", return_value=False), patch(
-            "app.views.KVrocksIndexer"
-        ) as indexer:
-            response = app.test_client().get("/ip/8.8.8.8/ptr")
+        self.access.return_value = False
+        response = self.http.get("/ip/8.8.8.8/ptr")
         self.assertIn(response.status_code, (302, 403))
-        indexer.assert_not_called()
+        self.indexer.assert_not_called()
 
-    def test_registered_route_returns_labels(self):
-        from app import app, appbuilder
-
-        indexer = SimpleNamespace(get_timestamp_for_ip=lambda _ip: self.timestamps)
-        with patch.object(appbuilder.sm, "has_access", return_value=True), patch(
-            "app.views.KVrocksIndexer", return_value=indexer
-        ), patch("app.views.client.index", return_value=self.index), patch(
-            "app.utils.index_activity.foreground_activity"
+    def test_search_rows_read_ptrs_from_newest_eligible_capture(self):
+        """Keep the search window and exclude older PTRs attached to the same UID."""
+        self.store.data.update(
+            {
+                "ip:8.8.8.8": {"old", "new"},
+                "ip:1.1.1.1": {"no-ptr"},
+                "doc:old": {"first_seen": "100", "last_seen": "120"},
+                "doc:new": {"first_seen": "200", "last_seen": "250"},
+                "doc:no-ptr": {"first_seen": "210", "last_seen": "250"},
+                "ptr_seen:old": {"first.example.org": "120"},
+                "ptr_seen:new": {
+                    "second.example.org": "210",
+                    "z.example.org": "250",
+                    "a.example.org": "250",
+                },
+                "ptr_seen:no-ptr": {"previous.example.org": "210"},
+                "tags:new": {"proto:http"},
+                "fqdn_requesteds:new": {"requested.example.org"},
+            }
+        )
+        for end, expected in (
+            (300, ["a.example.org", "z.example.org"]),
+            (175, ["first.example.org"]),
         ):
-            response = app.test_client().get("/ip/8.8.8.8/ptr")
-        self.assertEqual(response.status_code, 200)
-        self.assertIn('ptrclassify:allocation="dynamic"', response.json["labels"])
+            with self.subTest(end=end):
+                response = self.http.post(
+                    "/kvsearchview/tags",
+                    json={"ips": ["8.8.8.8", "1.1.1.1"], "from_ts": 100, "to_ts": end},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.json["ptr_hostnames_by_ip"],
+                    {"8.8.8.8": expected, "1.1.1.1": []},
+                )
+                if end == 300:
+                    self.assertEqual(
+                        response.json["tags_by_ip"]["8.8.8.8"], ["proto:http"]
+                    )
+                    self.assertEqual(
+                        response.json["requested_hostnames_by_ip"]["8.8.8.8"],
+                        ["requested.example.org"],
+                    )
 
     @skipUnless(shutil.which("node"), "Node.js required for PTR header checks")
     def test_header_rendering(self):
+        """Keep the header connected in both themes and render names as text."""
         subprocess.run(
             [shutil.which("node"), str(ROOT / "test/ip_latest_ptr_ui.js")],
             check=True,

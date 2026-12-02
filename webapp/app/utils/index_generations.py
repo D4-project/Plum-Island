@@ -12,6 +12,7 @@ from uuid import uuid4
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from itertools import islice
 from pathlib import Path
 import fcntl
 
@@ -267,16 +268,23 @@ class GenerationClient:
         """Create a logical pipeline; writes are always transactional."""
         return GenerationPipeline(self, transaction)
 
-    def scan_iter(self, match="*", count=100):
+    def scan_iter(self, match="*", count=100, *, predicate=None):
         """Enumerate visible keys without exposing control keys or ancestors."""
         for generation in self.chain():
             prefix = generation_prefix(generation)
-            for physical in self.raw.scan_iter(match=prefix + match, count=count):
-                if not generation and physical.startswith(CONTROL):
-                    continue
-                logical = physical[len(prefix) :]
-                if self.resolve_many([logical])[logical] == physical:
-                    yield logical
+            keys = (
+                physical[len(prefix) :]
+                for physical in self.raw.scan_iter(match=prefix + match, count=count)
+                if generation or not physical.startswith(CONTROL)
+            )
+            size = 1
+            if predicate is not None:
+                # Reject irrelevant values before resolving logical ownership.
+                keys = filter(predicate, keys)
+                size = max(1, count)
+            while batch := list(islice(keys, size)):
+                ownership = self.resolve_many(batch)
+                yield from (key for key in batch if ownership[key] == prefix + key)
 
     def sscan_iter(self, name, match=None, count=100):
         """Stream set members without materializing the full UID catalogue."""

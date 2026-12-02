@@ -56,6 +56,7 @@ def code_revision():
                 "index_generations.py",
                 "kvrocks.py",
                 "mutils.py",
+                "ptr_index.py",
             )
         }
     )

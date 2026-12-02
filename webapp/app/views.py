@@ -96,6 +96,7 @@ from .utils.index_reconciliation import reconciliation_status
 from .utils.index_retry import transient_error
 from .utils.ip_links import port_web_scheme
 from .utils.scanner_reports import display_scripts
+from .utils.ptr_index import read_ptr_history
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
 from .utils.search_debug import profile_search_page
 from .utils.search_query import (
@@ -1786,6 +1787,8 @@ class KVSearchView(BaseView):
             # "as_country",
             "fqdn",
             "fqdn_requested",
+            "ptr",
+            "lastptr",
             "host",
             "domain",
             "domain_requested",
@@ -1891,6 +1894,17 @@ class KVSearchView(BaseView):
             if base_key in exact_only_keywords and matched_suffix:
                 msg_error = f"Bad modifier for keyword: {key}"
                 continue
+            if base_key in {"ptr", "lastptr"}:
+                if for_tag_rule:
+                    msg_error = f"{base_key} is a search field"
+                    continue
+                if matched_suffix in {".not", ".nt"}:
+                    msg_error = f"Use NOT to exclude {base_key} matches"
+                    continue
+                value = value.lower() if matched_suffix else value.lower().rstrip(".")
+                if not value:
+                    msg_error = f"Empty value for keyword: {key}"
+                    continue
 
             if base_key == "engine":
                 value = value.strip().lower()
@@ -2383,12 +2397,9 @@ class KVSearchView(BaseView):
     @prioritized_search
     def tags(self):
         """
-        Return normalized tags for all scan UIDs behind a bounded batch of IPs.
+        Return tags, requested hostnames and PTRs for a bounded batch of IPs.
 
-        Tags are stored in Kvrocks and can be fetched independently from the
-        search result documents, allowing the search page to enrich rows
-        asynchronously without querying Meilisearch. UID history is limited
-        to the requested search time range.
+        Read enrichment from Kvrocks within the requested search time range.
         """
         payload = request.get_json(silent=True) or {}
         raw_ips = payload.get("ips")
@@ -2498,40 +2509,18 @@ class KVSearchView(BaseView):
                 "max_seen": max(last_seen_values) if last_seen_values else None,
             }
 
-        # Fetch PTR labels only for the newest in-range report per displayed IP.
-        # This keeps the async enrichment bounded to at most one Meilisearch
-        # document per IP instead of loading every report in the date window.
-        newest_uids = sorted({value[1] for value in newest_uid_by_ip.values()})
-        if newest_uids:
-            try:
-                ptr_documents = client.index("plum").get_documents(
-                    {
-                        "ids": newest_uids,
-                        "fields": ["id", "body.hostnames"],
-                        "limit": len(newest_uids),
-                    }
+        # A UID can retain PTRs from older captures. Show names from the
+        # latest capture of the selected UID, as for the other row metadata.
+        if newest_uid_by_ip:
+            ptr_pipeline = indexer.r.pipeline(transaction=False)
+            for _, uid in newest_uid_by_ip.values():
+                ptr_pipeline.hgetall(f"ptr_seen:{uid}")
+            for (ip, (last_seen, _)), history in zip(
+                newest_uid_by_ip.items(), ptr_pipeline.execute()
+            ):
+                ptr_hostnames_by_ip[ip] = sorted(
+                    name for name, seen in history.items() if int(seen) == last_seen
                 )
-                ptr_by_uid = {}
-                for document in ptr_documents.results:
-                    value = vars(document)
-                    body = value.get("body") or {}
-                    ptr_by_uid[str(value.get("id") or "")] = sorted(
-                        {
-                            str(entry.get("name") or entry.get("hostname") or "")
-                            .strip()
-                            .lower()
-                            .rstrip(".")
-                            for entry in body.get("hostnames") or []
-                            if isinstance(entry, dict)
-                            and str(entry.get("type") or "").upper() == "PTR"
-                            and str(entry.get("name") or entry.get("hostname") or "").strip()
-                        },
-                        key=str.lower,
-                    )
-                for ip, (_last_seen, uid) in newest_uid_by_ip.items():
-                    ptr_hostnames_by_ip[ip] = ptr_by_uid.get(uid, [])
-            except Exception:  # Keep tags and requested hostnames available if Meili is unavailable.
-                logger.exception("Unable to enrich search results with PTR hostnames")
         response = {
             "tags_by_ip": tags_by_ip,
             "timestamps_by_ip": timestamps_by_ip,
@@ -3266,35 +3255,26 @@ class IPDetailView(BaseView):
     @permission_name("detail")
     @prioritized_search
     def latest_ptr(self, ip):
-        """Classify the most recently observed PTR across the IP's history."""
+        """Return PTR history and classify one deterministic latest name."""
         if not is_valid_ip(ip):
             return jsonify(error="Invalid IP"), 400
         indexer = KVrocksIndexer(
             db.app.config["KVROCKS_HOST"], db.app.config["KVROCKS_PORT"]
         )
-        timestamps = indexer.get_timestamp_for_ip(ip)
-        uids = [uid for uid in timestamps if uid not in ("min_seen", "max_seen")]
-        uids.sort(key=lambda uid: (-(timestamps[uid].get("last_seen") or -1), uid))
-        index = client.index("plum")
-        for offset in range(0, len(uids), BATCH_SIZE):
-            batch = uids[offset : offset + BATCH_SIZE]
-            response = index.get_documents(
-                {"ids": batch, "fields": ["id", "body.hostnames"], "limit": len(batch)}
+        records = read_ptr_history(indexer.r, ip)
+        if records:
+            latest = records[0]
+            return jsonify(
+                ptr=latest["name"],
+                last_seen=latest["last_seen"],
+                latest=[
+                    entry["name"]
+                    for entry in records
+                    if entry["last_seen"] == latest["last_seen"]
+                ],
+                records=records,
+                labels=ptr_classifier.classify(latest["name"]).values(),
             )
-            documents = {
-                str(
-                    document.get("id") if isinstance(document, dict) else document.id
-                ): (document if isinstance(document, dict) else vars(document))
-                for document in response.results
-            }
-            for uid in batch:
-                body = documents.get(uid, {}).get("body") or {}
-                ptrs, _resolved = self._extract_hostname_details(body.get("hostnames"))
-                if ptrs:
-                    ptr = ptrs[0]
-                    return jsonify(
-                        ptr=ptr, labels=ptr_classifier.classify(ptr).values()
-                    )
         return jsonify(ptr=None, labels=[])
 
     @expose("/<string:ip>/observation/<string:uid>")

@@ -13,6 +13,7 @@ from uuid import uuid4
 try:
     from .kvrocks import KVrocksIndexer
     from .mutils import normalized_field_values
+    from .ptr_index import merge_ptr_history, ptr_history_key
     from .search_query import iter_criteria
     from .scan_ports import build_scan_port, queue_scan_port, read_scan_ports
     from .index_generations import (
@@ -29,6 +30,7 @@ try:
 except ImportError:
     from kvrocks import KVrocksIndexer
     from mutils import normalized_field_values
+    from ptr_index import merge_ptr_history, ptr_history_key
     from search_query import iter_criteria
     from scan_ports import build_scan_port, queue_scan_port, read_scan_ports
     from index_generations import (
@@ -143,6 +145,7 @@ def _load_documents(client, uids, *, preserve_storage=False):
         for field in FIELDS:
             pipe.smembers(f"{field}s:{uid}")
         pipe.get(f"contributions:{uid}")
+        pipe.hgetall(f"ptr_seen:{uid}")
     values = iter(pipe.execute())
     documents = []
     for uid in uids:
@@ -153,6 +156,9 @@ def _load_documents(client, uids, *, preserve_storage=False):
             if not document["engine"]:
                 document["engine"] = ["nmap"]
         document["_contributions"] = json.loads(next(values) or "{}")
+        history = next(values) or {}
+        if history:
+            document["_ptr_seen"] = merge_ptr_history(history)
         documents.append(document)
     return documents
 
@@ -175,11 +181,17 @@ def merge_history(document, before):
     first, last = KVrocksIndexer.merged_seen_range(document, before)
     if first is not None:
         document.update(first_seen=first, last_seen=last)
+    if history := before.get("_ptr_seen"):
+        document["_ptr_seen"] = history
 
 
 def unchanged_capture_fields(before, document):
     """Compare the structural values the full Kvrocks writer would store."""
-    if before.get("ip") != document["ip"] or "nse_marker" in before:
+    if (
+        before.get("ip") != document["ip"]
+        or "nse_marker" in before
+        or before.get("_ptr_seen", {}) != KVrocksIndexer.document_ptr_history(document)
+    ):
         return False
     first_seen, last_seen = KVrocksIndexer.merged_seen_range(before, document)
     if first_seen is not None and (
@@ -492,6 +504,13 @@ def remove_document(client, uid, before):  # pylint: disable=too-many-locals
     current = load_document(client, uid)
     pipe = client.pipeline()
     ips = {item.get("ip") for item in (current, before)} - {None, ""}
+    ptrs = set(current.get("_ptr_seen", {})) | set(before.get("_ptr_seen", {}))
+    for name in sorted(ptrs):
+        pipe.srem(f"ptr:{name}", uid)
+    if ptrs:
+        for ip in sorted(ips):
+            pipe.zrem(ptr_history_key(ip), *(f"{uid}|{name}" for name in sorted(ptrs)))
+        pipe.delete(f"ptr_seen:{uid}")
     for item in (current, before):
         for field in FIELDS:
             for value in item.get(field, []):

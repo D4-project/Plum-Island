@@ -18,7 +18,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "webapp/app/utils"))
 from kvrocks import KVrocksIndexer  # pylint: disable=wrong-import-position
-from index_generations import GenerationClient  # pylint: disable=wrong-import-position
+from index_generations import (  # pylint: disable=wrong-import-position
+    GenerationClient,
+    generation_prefix,
+)
 from search_query import compile_query  # pylint: disable=wrong-import-position
 from search_plan import CandidatePlanner  # pylint: disable=wrong-import-position
 from search_timestamps import search_timestamps  # pylint: disable=wrong-import-position
@@ -173,8 +176,9 @@ class ManagedMemoryReader(GenerationClient):
     def pipeline(self, transaction=True):
         return self.raw.pipeline(transaction=transaction)
 
-    def scan_iter(self, match="*", count=100):
-        return self.raw.scan_iter(match=match, count=count)
+    def scan_iter(self, match="*", count=100, *, predicate=None):
+        keys = self.raw.scan_iter(match=match, count=count)
+        return filter(predicate, keys) if predicate is not None else keys
 
 
 def managed_reader(indexer):
@@ -206,6 +210,53 @@ def sample_indexer():
 
 class SearchMatchingTest(unittest.TestCase):
     """Preserve UID matching behavior independently of transport strategy."""
+
+    def test_indexed_suggestions_batch_ownership_and_preserve_order(self):
+        """Retain the scan limit, ownership and legacy ordering of tag candidates."""
+        active = generation_prefix("active")
+        parent = generation_prefix("parent")
+        store = MemoryClient(
+            {
+                active + "tag:product:zulu": {"u1"},
+                active + "tag:vendor:nginx": {"u1"},
+                parent + "tag:product:zulu": {"u2"},
+                parent + "tag:product:obsolete": {"u2"},
+                parent + "tag:product:nginx-edge": {"u2"},
+                parent + "tag:product:apache": {"u2"},
+                GenerationClient.owned("active"): {
+                    "tag:product:zulu",
+                    "tag:product:obsolete",
+                    "tag:vendor:nginx",
+                },
+                GenerationClient.owned("parent"): {
+                    "tag:product:zulu",
+                    "tag:product:obsolete",
+                    "tag:product:nginx-edge",
+                    "tag:product:apache",
+                },
+            }
+        )
+        client = GenerationClient(store, "active")
+        client._chain = ["active", "parent"]
+        indexer = make_indexer()
+        indexer.r = client
+        expected = [
+            "product:zulu",
+            "vendor:nginx",
+            "product:nginx-edge",
+            "product:apache",
+        ]
+        sequential = [key.removeprefix("tag:") for key in client.scan_iter("tag:*")]
+        self.assertEqual(sequential, expected)
+        serial_pipelines = len(store.batches)
+        store.batches.clear()
+        self.assertEqual(indexer.get_indexed_values("tag", limit=3), expected[:3])
+        self.assertLess(len(store.batches), serial_pipelines)
+        self.assertTrue(any(len(commands) > 1 for _, commands in store.batches))
+        self.assertEqual(
+            indexer.get_indexed_values("tag", prefix="product:n"),
+            ["product:nginx-edge"],
+        )
 
     def test_duplicate_scan_keys_missing_sets_and_no_matches(self):
         indexer = sample_indexer()

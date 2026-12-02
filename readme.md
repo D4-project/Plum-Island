@@ -38,6 +38,7 @@ The search index supports fields such as:
 
 - `ip`, `net`, `port`
 - `fqdn`, `fqdn_requested`, `domain`, `domain_requested`, `host`, `tld`
+- `ptr`, `lastptr` for historical and latest scanner PTR names
 - `http_title`, `http_cookiename`, `http_etag`, `http_server`
 - `http_header`, `http_headval`
 - `http_favicon_path`, `http_favicon_mmhash`, `http_favicon_md5`, `http_favicon_sha256`

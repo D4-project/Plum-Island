@@ -192,10 +192,11 @@ help. Jinja escapes labels and query terms; `shlex.quote` preserves literal tag
 values in complete `tag:` terms. Browser toggling issues no requests and does not
 submit or reset the query, dates, result state or pagination.
 
-This change affects the helper table only. Autocomplete and Discovery API `tags`
-retain their existing contracts; the latter intentionally lists configured active
-rule tags, including namespaces outside the five UI columns. These are different
-catalogue sources and must not be described as equivalent.
+Autocomplete reads up to 4,096 distinct indexed `tag:*` values and merges active
+SQL rule tags. The Kvrocks scan resolves generation ownership in batches of up
+to 1,000 candidate keys. Matching and ranking by the typed fragment happen after
+the merge. Discovery API `tags` lists configured active rule tags, including
+namespaces outside the five UI columns.
 
 `parse_query` delegates to `utils/search_query.py`: a quote-aware tokenizer splits
 unquoted parentheses, with `shlex` decoding literal tokens. The compiler calls
@@ -840,6 +841,23 @@ These measurements support deploying the narrower scalar read change; they do
 not validate browser first-paint/progress, sustained concurrent users, completed
 export files, ingestion lag, full-scale cutover or a universal latency bound.
 Keep #271 open until those operational acceptance checks are complete.
+
+## Reverse DNS filters
+
+Capture ingestion records typed PTR names separately from the generic hostname
+fields. Each UID retains its last observation time per name, including when a
+later scan has a different name under the same UID. An IP-level sorted set
+keeps that evidence tied to the UID so reconciliation and purge can preserve
+or remove it with the original capture.
+
+`ptr` matches historical UID membership. `lastptr` selects all names sharing
+the newest PTR timestamp for an IP, then matches the candidate UIDs on that IP.
+Small scopes read PTR evidence directly. Broad prefix queries seek a literal
+prefix in the PTR reverse index. Broad substring queries scan PTR name keys.
+The IP overview reads its PTR history from the Kvrocks IP timeline. Search
+rows read PTRs from the newest eligible UID in the search window, using the
+timestamped names in `ptr_seen:<uid>`. Both displays depend on PTR coverage
+from ingestion or source reconciliation.
 
 ## Required change workflow and verification
 

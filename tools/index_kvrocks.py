@@ -54,6 +54,9 @@ INDEX_FIELDS = [
 REBUILD_KEY_PATTERNS = [
     "uid:*",
     "ip:*",
+    "ptr:*",
+    "ptr_seen:*",
+    "ip_ptr_seen:*",
 ]
 
 DEFAULT_BATCH_SIZE = 1000

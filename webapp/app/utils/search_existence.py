@@ -5,6 +5,7 @@ import ipaddress
 import time
 
 from app.utils.search_plan import build_plan
+from app.utils.ptr_index import read_latest_ptrs
 
 BATCH_SIZE = 64
 
@@ -13,7 +14,11 @@ def _seed_keys(node):
     """Choose exact index sets that cover every possible match, when available."""
     if node.kind == "term":
         field, (value,) = node.fields[0]
-        if "." in field or field == "net" or (field == "engine" and value == "nmap"):
+        if (
+            "." in field
+            or field in {"net", "lastptr"}
+            or (field == "engine" and value == "nmap")
+        ):
             return ()
         return (f"{field}:{value}",)
     if node.kind == "not":
@@ -73,7 +78,7 @@ def _matches(node, matches):
     return combine(_matches(child, matches) for child in node.children)
 
 
-def _evaluate_term(indexer, pipe, term, uid, ip):
+def _evaluate_term(indexer, pipe, term, uid, ip, latest_ptrs):
     """Queue the index read and return how to interpret its response."""
     field, (value,) = term.fields[0]
     base, _, modifier = field.partition(".")
@@ -82,6 +87,11 @@ def _evaluate_term(indexer, pipe, term, uid, ip):
         return False, lambda _response: ip in network
     if field == "engine" and value not in {"nmap", "masscan"}:
         return False, lambda _response: False
+    if base == "lastptr":
+        return False, lambda _response: any(
+            indexer.ptr_value_matches(name, value, modifier)
+            for name in latest_ptrs.get(str(ip), ())
+        )
     if not modifier:
         key = "engine:masscan" if field == "engine" else f"{field}:{value}"
         pipe.sismember(key, uid)
@@ -94,7 +104,10 @@ def _evaluate_term(indexer, pipe, term, uid, ip):
         # Search Scans' time-scoped matcher has no matches for these modifiers.
         return False, lambda _response: False
 
-    pipe.smembers(f"{base}s:{uid}")
+    if base == "ptr":
+        pipe.hgetall(f"ptr_seen:{uid}")
+    else:
+        pipe.smembers(f"{base}s:{uid}")
 
     def match_value(values):
         # pylint: disable=protected-access
@@ -133,9 +146,14 @@ def _recent_candidates(client, uids, start, end):
 
 def evaluate_observation_batch(indexer, terms, candidates):
     """Evaluate each predicate once per observation in one bounded pipeline."""
+    latest = (
+        read_latest_ptrs(indexer.r, (str(ip) for _, ip in candidates))
+        if any(term.fields[0][0].partition(".")[0] == "lastptr" for term in terms)
+        else {}
+    )
     pipe = indexer.r.pipeline(transaction=False)
     checks = [
-        [_evaluate_term(indexer, pipe, term, uid, ip) for term in terms]
+        [_evaluate_term(indexer, pipe, term, uid, ip, latest) for term in terms]
         for uid, ip in candidates
     ]
     responses = iter(pipe.execute())

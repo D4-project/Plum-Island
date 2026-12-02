@@ -23,10 +23,10 @@ import re
 
 try:
     from .domains import parse_hostname
-    from .scanner_reports import normalize_masscan_port, report_engine
+    from .scanner_reports import normalize_masscan_port, ptr_names, report_engine
 except ImportError:
     from domains import parse_hostname
-    from scanner_reports import normalize_masscan_port, report_engine
+    from scanner_reports import normalize_masscan_port, ptr_names, report_engine
 
 try:
     from .tagrules import apply_tag_rules_to_document
@@ -324,13 +324,20 @@ def serialize_certificate_name(name):
 
 
 def prepare_kvrocks_document(raw_doc, parsed_doc, tag_rules=None):
-    """Add certificate indexes to a copy destined for Kvrocks.
+    """Add certificate and PTR index data to a copy destined for Kvrocks.
 
     ``parse_json`` remains the public parser and is deliberately not modified by
     this enrichment step. The raw scan document is used only while preparing the
     secondary Kvrocks document.
     """
     indexed_doc = dict(parsed_doc or {})
+    names = ptr_names(raw_doc or {})
+    if names:
+        body = raw_doc["body"]
+        indexed_doc["_ptr_observation"] = (
+            names,
+            body.get("endtime") or body.get("starttime"),
+        )
     issuer_dns = []
     subject_dns = []
     issuer_cns = []

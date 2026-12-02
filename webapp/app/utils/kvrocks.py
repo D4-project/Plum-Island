@@ -9,12 +9,15 @@ try:
     from .mutils import normalized_field_values
     from .timeutils import utcnow_iso
     from .index_generations import GenerationClient, READER_SCOPE
+    from .ptr_index import merge_ptr_history, queue_ptr_history, read_latest_ptrs
 except ImportError:
     from mutils import normalized_field_values
     from timeutils import utcnow_iso
     from index_generations import GenerationClient, READER_SCOPE
+    from ptr_index import merge_ptr_history, queue_ptr_history, read_latest_ptrs
 from datetime import datetime, timezone
 import ipaddress
+from itertools import islice
 import logging
 import re
 import redis
@@ -33,6 +36,8 @@ class KVrocksIndexer:
     # Bound extra reads and use fields with paired value sets per managed UID.
     SCOPED_SUBSTRING_FIELDS = frozenset({"http_title", "http_server", "banner"})
     SCOPED_SUBSTRING_LIMIT = 128
+    PTR_FIELDS = frozenset({"ptr", "lastptr"})
+    PTR_BATCH_SIZE = 256
     TAG_CATALOGUE_BATCH_SIZE = 500
     accepts_source_documents = True
 
@@ -142,6 +147,19 @@ class KVrocksIndexer:
         ]
         return (min(bounds), max(bounds)) if bounds else (None, None)
 
+    @classmethod
+    def document_ptr_history(cls, document):
+        """Use source observation time even when document dates were merged."""
+        history = document.get("_ptr_seen", {})
+        observation = document.get("_ptr_observation")
+        if not observation:
+            return history
+        names, timestamp = observation
+        seen = cls.normalize_timestamp(timestamp)
+        return merge_ptr_history(
+            history, dict.fromkeys(names, -1 if seen is None else seen)
+        )
+
     def flushdb(self):
         """
         This method will drop the index database
@@ -168,9 +186,20 @@ class KVrocksIndexer:
 
         prefix = str(prefix or "").strip().lower()
         pattern = f"{field}:{prefix}*" if prefix else f"{field}:*"
+        count = min(max(limit, 1), 1000)
+        client = self.r
+        if isinstance(client, GenerationClient):
+            field_prefix = f"{field}:"
+            keys = client.scan_iter(
+                match=pattern,
+                count=count,
+                predicate=lambda key: key.startswith(field_prefix),
+            )
+        else:
+            keys = client.scan_iter(match=pattern, count=count)
         values = []
         seen = set()
-        for key in self.r.scan_iter(match=pattern, count=min(max(limit, 1), 1000)):
+        for key in keys:
             value = key.split(":", 1)[1].strip().lower()
             if not value or value in seen:
                 continue
@@ -302,13 +331,18 @@ class KVrocksIndexer:
             by_uid = {}
             for document in docs[i : i + batch_size]:
                 uid = document["uid"]
+                if history := self.document_ptr_history(document):
+                    document = dict(document, _ptr_seen=history)
                 if uid in by_uid:
-                    first_seen, last_seen = self.merged_seen_range(
-                        by_uid[uid], document
-                    )
+                    previous = by_uid[uid]
+                    first_seen, last_seen = self.merged_seen_range(previous, document)
                     document = dict(
                         document, first_seen=first_seen, last_seen=last_seen
                     )
+                    if previous.get("_ptr_seen"):
+                        document["_ptr_seen"] = merge_ptr_history(
+                            previous["_ptr_seen"], document.get("_ptr_seen", {})
+                        )
                 by_uid[uid] = document
             batch = list(by_uid.values())
             existing_pipe = self.r.pipeline(transaction=False)
@@ -321,6 +355,8 @@ class KVrocksIndexer:
                 uid = doc["uid"]
                 for field in keywords:
                     existing_values_pipe.smembers(f"{field}s:{uid}")
+                if doc.get("_ptr_seen"):
+                    existing_values_pipe.hgetall(f"ptr_seen:{uid}")
             existing_values = existing_values_pipe.execute()
 
             pipe = self.r.pipeline(transaction=False)
@@ -388,6 +424,11 @@ class KVrocksIndexer:
                     for value in normalized_field_values(values):
                         pipe.sadd(f"{field}:{value}", uid)
                         pipe.sadd(f"{field}s:{uid}", value)
+                if doc.get("_ptr_seen"):
+                    history = merge_ptr_history(
+                        next(existing_values_iter), doc["_ptr_seen"]
+                    )
+                    queue_ptr_history(pipe, uid, ip, history)
             if include_tags:
                 self._queue_tag_catalogue(pipe, batch)
             pipe.execute()
@@ -614,6 +655,120 @@ class KVrocksIndexer:
                 matches.update(self.r.smembers(key).intersection(scoped_uids))
         return matches
 
+    def get_ptr_uids(self, field, value, scoped_uids=None):
+        """Find PTR evidence, with latest selection independent of the UID scope."""
+        base, modifier = self._split_field_modifier(field)
+        if modifier in {"not", "nt"} or scoped_uids == set():
+            return set()
+        value = value.strip().lower()
+        if not modifier:
+            value = value.rstrip(".")
+        if not value:
+            return set()
+        if scoped_uids is not None and len(scoped_uids) <= self.SCOPED_SUBSTRING_LIMIT:
+            if base == "lastptr":
+                ips = self.get_ip_from_uids(scoped_uids)
+                latest = read_latest_ptrs(self.r, ips)
+                return {
+                    uid
+                    for ip, uids in ips.items()
+                    if any(
+                        self.ptr_value_matches(name, value, modifier)
+                        for name in latest.get(ip, ())
+                    )
+                    for uid in uids
+                }
+            pipe = self.r.pipeline(transaction=False)
+            for uid in scoped_uids:
+                pipe.hgetall(f"ptr_seen:{uid}")
+            return {
+                uid
+                for uid, history in zip(scoped_uids, pipe.execute())
+                if any(
+                    self.ptr_value_matches(name, value, modifier) for name in history
+                )
+            }
+
+        if not modifier:
+            matches = self.r.smembers(f"ptr:{value}")
+        else:
+            matches = self._get_ptr_value_uids(value, modifier)
+        if base == "ptr":
+            return matches if scoped_uids is None else matches.intersection(scoped_uids)
+        return self._expand_latest_ptr_uids(matches, value, modifier, scoped_uids)
+
+    def _get_ptr_value_uids(self, value, modifier):
+        """Resolve only matching PTR keys and batch their membership reads."""
+        client = self.r
+        pattern = "ptr:*"
+        if modifier in {"bg", "begin"}:
+            pattern = f"ptr:{self._escape_redis_glob(value)}*"
+
+        def matches(key):
+            return self.ptr_value_matches(key[4:], value, modifier)
+
+        batch_size = self.PTR_BATCH_SIZE
+        if isinstance(client, GenerationClient):
+            keys = client.scan_iter(match=pattern, count=batch_size, predicate=matches)
+        else:
+            keys = filter(matches, client.scan_iter(match=pattern, count=batch_size))
+        pipe = client.pipeline(transaction=False)
+        result = set()
+        while batch := list(islice(keys, batch_size)):
+            for key in batch:
+                pipe.smembers(key)
+            result.update(*pipe.execute())
+        return result
+
+    def _expand_latest_ptr_uids(self, candidates, value, modifier, scoped_uids):
+        """Verify PTR candidate IPs in bounded batches and expand to their UIDs."""
+        candidates = list(candidates)
+        ips = set()
+        for offset in range(0, len(candidates), self.PTR_BATCH_SIZE):
+            ips.update(
+                self.get_ip_from_uids(candidates[offset : offset + self.PTR_BATCH_SIZE])
+            )
+        ips = sorted(ips)
+        matches = set()
+        pipe = self.r.pipeline(transaction=False)
+        for offset in range(0, len(ips), self.PTR_BATCH_SIZE):
+            latest = read_latest_ptrs(
+                self.r, ips[offset : offset + self.PTR_BATCH_SIZE]
+            )
+            for ip, names in latest.items():
+                if any(self.ptr_value_matches(name, value, modifier) for name in names):
+                    pipe.smembers(f"ip:{ip}")
+            for uids in pipe.execute():
+                matches.update(
+                    uids if scoped_uids is None else uids.intersection(scoped_uids)
+                )
+        return matches
+
+    @classmethod
+    def ptr_value_matches(cls, name, value, modifier):
+        """Check normalized PTR names using the standard literal modifiers."""
+        return (
+            cls._modifier_matches(name, value, modifier) if modifier else name == value
+        )
+
+    def _filter_ptr_criteria(self, criteria, scope):
+        """Intersect repeated PTR values and keep the original criterion order."""
+        for field, values in criteria.items():
+            for value in values if isinstance(values, list) else [values]:
+                scope = self.get_ptr_uids(field, value, scope)
+                if not scope:
+                    return []
+        return list(scope or ())
+
+    @classmethod
+    def _ptr_criteria(cls, criteria):
+        """Select criteria that require the PTR index."""
+        return {
+            key: value
+            for key, value in criteria.items()
+            if key.partition(".")[0] in cls.PTR_FIELDS
+        }
+
     def _get_uids_for_http_headval(self, raw_value, suffix="", scoped_uids=None):
         """
         Resolve http_headval:header[.modifier]:value against exact header names.
@@ -731,6 +886,13 @@ class KVrocksIndexer:
             1 and 2 user with sscan
             Cache Results a couple of min ( hash query -> set + timeout).
         """
+
+        if ptr_criteria := self._ptr_criteria(criteria):
+            remaining = {
+                key: value for key, value in criteria.items() if key not in ptr_criteria
+            }
+            scope = set(self.get_uids_by_criteria(remaining)) if remaining else None
+            return self._filter_ptr_criteria(ptr_criteria, scope)
 
         if "engine" in criteria:
             remaining = {
@@ -916,6 +1078,16 @@ class KVrocksIndexer:
         partial_result = set(scoped_uids or [])
         if not criteria or not partial_result:
             return []
+
+        if ptr_criteria := self._ptr_criteria(criteria):
+            remaining = {
+                key: value for key, value in criteria.items() if key not in ptr_criteria
+            }
+            if remaining:
+                partial_result = set(
+                    self.get_uids_by_criteria_scoped(remaining, partial_result)
+                )
+            return self._filter_ptr_criteria(ptr_criteria, partial_result)
 
         if "engine" in criteria:
             remaining = {

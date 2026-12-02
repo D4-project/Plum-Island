@@ -15,6 +15,23 @@ def report_engine(document):
     )
 
 
+def ptr_names(document):
+    """Extract distinct reverse names from scanner host records."""
+    hostnames = (document.get("body") or {}).get("hostnames")
+    if not isinstance(hostnames, list):
+        return []
+    return sorted(
+        {
+            name
+            for entry in hostnames
+            if isinstance(entry, dict)
+            and str(entry.get("type") or "").upper() == "PTR"
+            and isinstance(value := entry.get("name") or entry.get("hostname"), str)
+            and (name := value.strip().rstrip(".").lower())
+        }
+    )
+
+
 def display_scripts(port):
     """Show Masscan observations through the same NSE blocks as Nmap reports."""
     return [

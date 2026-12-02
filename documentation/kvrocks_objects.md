@@ -35,6 +35,9 @@ Inputs may be epoch seconds, epoch milliseconds, or ISO timestamps; they are nor
 | `ip:{ip}` | set | UID | Exact IP search |
 | `first_seen_index` | sorted set | UID scored by `first_seen` | Date interval filtering |
 | `last_seen_index` | sorted set | UID scored by `last_seen` | Date interval filtering |
+| `ptr:<name>` | set | UID | Historical scanner PTR membership |
+| `ptr_seen:<uid>` | hash | Normalized PTR name to latest observation time | History and removal of one document's PTR evidence |
+| `ip_ptr_seen:<ip>` | sorted set | UID and PTR name pairs scored by observation time | PTR history and newest names across all retained UIDs for an IP |
 
 Example:
 

@@ -298,6 +298,8 @@ select one port number.
 | `net` | | CIDR network. Networks from `/16` to `/24` are indexed directly; other masks are resolved through the closest indexed scope and filtered |
 | `fqdn` | `like`, `begin` | Fully qualified domain name found during enrichment, including TLS certificate DNS SAN and subject CN names |
 | `fqdn_requested` | `like`, `begin` | FQDN originally submitted to the scanner |
+| `ptr` | `like`, `begin` | Reverse DNS name recorded by a scanner in an observation |
+| `lastptr` | `like`, `begin` | Most recently observed reverse DNS names for the IP |
 | `domain_requested` | `like`, `begin` | Requested domain submitted to the scanner |
 | `host` | `like`, `begin` | Hostname/subdomain part |
 | `domain` | `like`, `begin` | DNS domain found during enrichment, including normalized TLS certificate DNS SAN and subject CN names |
@@ -327,6 +329,21 @@ select one port number.
 | `x509_san` | `like`, `begin` | TLS certificate subject alternative names |
 
 Certificate-derived `fqdn`, `host`, and `domain` values require rebuilding/reimporting the Kvrocks index for scans collected before the parser change.
+
+### Reverse DNS history
+
+Use `ptr.lk:example.org` or `ptr.bg:mail` to match a historical scanner PTR.
+Use `lastptr.lk:example.org` or `lastptr.bg:mail` for the latest names for each IP.
+The date window selects candidate observations. The latest PTR is computed
+across the IP's retained history, using the observation time. All names at the
+latest time qualify. An observation without a PTR leaves this history intact.
+
+Open the IP overview to see the latest PTR and expand its history with the
+last observation date of each distinct name. Search rows show indexed PTRs
+from the newest eligible capture in the search window. Historical scans gain these
+filters through automatic source reconciliation from retained Meili documents.
+PTR values overwritten before this index existed can only be recovered from
+older raw reports.
 
 Certificate name compatibility: older indexes used `x509_issuer` and
 `x509_subject` for commonName only. CN searches now use `x509_issuer_cn` and
