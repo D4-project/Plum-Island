@@ -778,7 +778,13 @@ class ReparseDeltaIntegrationTest(ReconciliationCase):
         staged = GenerationClient(self.raw, worker.job["id"])
         self.assertEqual(
             self.raw.smembers(staged.owned(staged.generation)),
-            {"coverage:one", "tag_catalogue"},
+            {"coverage:one", "scan_port:one", "tag_catalogue"},
+        )
+        previous_port = json.loads(parent.get("scan_port:one"))
+        self.assertEqual(previous_port["port"], 443)
+        self.assertEqual(
+            json.loads(staged.get("scan_port:one")),
+            dict(previous_port, revision=worker.plan.snapshot["revision"]),
         )
         self.assertNotEqual(staged.get("coverage:one"), parent.get("coverage:one"))
         self.assertEqual(staged.hgetall("doc:one"), parent.hgetall("doc:one"))
@@ -926,6 +932,10 @@ class RetagIntegrationTest(ReconciliationCase):
             ["b-middle", "z-old", "one"],
         )
         self.meili.get_document.assert_not_called()
+        counts = reconciliation_status(self.raw)["work_counts"]
+        self.assertEqual(counts["incremental_kvrocks"], 3)
+        self.assertEqual(counts["other_or_unmeasured"], 1)
+        self.assertEqual(sum(counts.values()), 4)
         self.assertEqual(read_json(self.raw, "published"), changed)
 
     def test_fast_retag_switches_at_checkpoint_and_replays_inherited_journal(self):
@@ -1195,6 +1205,32 @@ class ReconciliationPacingTest(ReconciliationCase):
         response.status_code = 404
         response._content = json.dumps({"code": code, "message": code}).encode()
         return MeilisearchApiError(code, response)
+
+    def test_checkpoint_counts_work_paths_per_generation(self):
+        """Real worker decisions produce exclusive counts and reset on each publication."""
+        for state, path in (
+            (self.first, "full_rebuild"),
+            (snapshot([("a", "port:443", ["type:server"])]), "incremental_kvrocks"),
+            (
+                snapshot([("a", 'port:443 AND nse.body.lk:"plum"', ["type:server"])]),
+                "incremental_nse",
+            ),
+            (
+                snapshot([("a", "port:443", ["type:server"])], {"server": True}),
+                "coverage_reparse",
+            ),
+        ):
+            with self.subTest(path=path):
+                queue_snapshot(self.raw, state)
+                self.paced().run()
+                status = reconciliation_status(self.raw)
+                self.assertEqual(status["phase"], "up_to_date")
+                self.assertEqual(status["work_counts"][path], 1)
+                self.assertEqual(
+                    sum(status["work_counts"].values()), status["processed"]
+                )
+                self.assertEqual(status["processed"], 1)
+                self.assertEqual(status["work_counts"]["other_or_unmeasured"], 0)
 
     def test_copy_timeout_after_missing_document_retries_same_job(self):
         """A lost COPY reply after a handled 404 keeps the durable candidate."""
@@ -1648,7 +1684,9 @@ class ReconciliationPacingTest(ReconciliationCase):
         worker.start()
         while not worker.job["candidates_ready"]:
             worker.prepare_candidates_batch()
+        worker._claim_candidates()  # pylint: disable=protected-access
         before = read_json(self.raw, "job")
+        self.assertTrue(before["pending_uids"])
 
         def stop(_check):
             worker.stopping = True

@@ -3,6 +3,8 @@
 - Validate HTTP header requirements once per historical retag plan. Compatible
   captures reuse that validation. Checkpoints from the trimmed-value release
   retain their revision when resuming.
+- Report the number of incremental retags and source reparses in admin diagnostics.
+  Stopping during the preliminary port backfill marks an active retag as paused.
 
 - Trim surrounding whitespace consistently during tagging, Kvrocks indexing and
   historical retagging. Report padded values in the rule editor and YAML importer.

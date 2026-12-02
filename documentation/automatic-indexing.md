@@ -244,6 +244,24 @@ Coverage records reference the parser and HTTP collection profile actually used
 for each capture. The worker validates the HTTP requirements of all rules when
 it builds the frozen plan. For each historical capture it then compares the
 stored code revision, additional TLDs and header collection with that plan.
+
+The admin endpoint `GET /api/v1/diagnostics/snapshot` exposes
+`indexing.data.work_counts` for the current or most recently completed generation.
+Counters accumulate at batch checkpoints and add up to `indexing.data.processed`.
+
+| Counter | Historical observations counted |
+|---|---|
+| `incremental_kvrocks` | Reused indexed fields and evaluated rules using Kvrocks alone. |
+| `incremental_nse` | Reused indexed fields and fetched source text for an NSE rule. |
+| `coverage_reparse` | Reparsed the source because the capture's coverage was missing or incompatible. |
+| `full_rebuild` | Reparsed the source during a full rebuild. |
+| `other_or_unmeasured` | Includes deletions, exclusions, deferred sources, progress from an older worker and writes recovered before their measuring checkpoint. |
+
+For a measurement interval, subtract two snapshots with the same nonempty
+`indexing.data.generation`. Divide the
+increase in the two incremental counters by the increase in `processed` for
+the confirmed incremental share. A zero increase means no rate is available.
+
 Unknown legacy coverage and missing required fields trigger
 Meilisearch reparsing. Known absence differs from a field never indexed.
 Non-exact HTTP header dependencies require explicit supported collection/rules;

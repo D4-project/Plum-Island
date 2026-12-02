@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from threading import Lock
@@ -590,9 +590,23 @@ def reconciliation_status(raw):
         phase = "queued"
     elif not pending and published and phase in ("done", "waiting_for_scheduler"):
         phase = "up_to_date"
+    counts = job.get("work_counts", {})
+    work_counts = {
+        key: counts.get(key, 0)
+        for key in (
+            "incremental_kvrocks",
+            "incremental_nse",
+            "coverage_reparse",
+            "full_rebuild",
+        )
+    }
+    processed = job.get("processed", 0)
+    work_counts["other_or_unmeasured"] = processed - sum(work_counts.values())
     return {
         "phase": phase,
-        "processed": job.get("processed", 0),
+        "generation": job.get("id"),
+        "processed": processed,
+        "work_counts": work_counts,
         "total": job.get("total"),
         "revision": processing.get("revision", "")[:12],
         "pending_changes": pending_rules,
@@ -952,10 +966,10 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
         )
 
     def process_uid(self, uid):
-        """Fetch source outside the write barrier; replays cover concurrent edits."""
+        """Process a capture and report its path on the first acknowledged write."""
         if self.raw.sismember(CONTROL + "deleted:" + journal_id(self.job), uid):
             self.raw.sadd(CONTROL + "processed:" + self.job["id"], uid)
-            return
+            return None
         base = GenerationClient(self.raw, self.job["parent"])
         profile_id = base.get(f"coverage:{uid}")
         profile = read_json(self.raw, "coverage:" + profile_id) if profile_id else None
@@ -1020,7 +1034,12 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
                     full=reparse,
                     rule_drift=clear_drift,
                 )
-            self.raw.sadd(CONTROL + "processed:" + self.job["id"], uid)
+            first_write = self.raw.sadd(CONTROL + "processed:" + self.job["id"], uid)
+        if not first_write:
+            return None
+        if reparse:
+            return "full_rebuild" if self.job["full"] else "coverage_reparse"
+        return "incremental_nse" if needs_source else "incremental_kvrocks"
 
     def _can_save_reparse_delta(self, target, uid):
         """Reject a changed parent or a capture already written in this staging job."""
@@ -1084,18 +1103,22 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
             with write_barrier(background=True):
                 self._delta_journal_checkpoint = (journal, self.raw.llen(journal))
         completed = 0
+        work_counts = Counter(self.job.get("work_counts", {}))
         try:
             for uid, already_done in zip(batch, done):
                 if self.stopping:
                     break
                 if not already_done:
-                    self.process_uid(uid)
+                    path = self.process_uid(uid)
+                    if path is not None:
+                        work_counts[path] += 1
                 completed += 1
         finally:
             self._delta_journal_checkpoint = None
         self.checkpoint(
             pending_uids=pending[completed:],
             processed=int(self.raw.scard(CONTROL + "processed:" + self.job["id"])),
+            work_counts=dict(work_counts),
         )
 
     def _plan_for_journal(self, revision):

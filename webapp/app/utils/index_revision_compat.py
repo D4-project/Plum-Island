@@ -5,18 +5,25 @@ evaluator or other fingerprinted file falls back to its new revision as usual.
 Do not add a general bypass: frozen jobs and published coverage depend on this.
 """
 
+TRIMMED_VALUE_REVISION = (
+    "2a5fc881e0be523ffb82ed06cc3cbf77c0b558b8ee2489661b8e2b96a95b92dc"
+    "5dcbe34eb545ae3439a68918375d1ee2bdf21243f8e45fa0f16eff35b566c7b8"
+)
+
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Optional checkpoint counters do not affect candidate selection or data.
+    (
+        "64d7a8650bd9948c4b916d776d86e240f27f142a8fe37bd32ddb75a440e9c867"
+        "534a446ade58c7667ee4d51535c4e9dfa89c47b79e4cce23b9c327eb97ed7510"
+    ): TRIMMED_VALUE_REVISION,
     # Checking HTTP rule requirements when the plan is constructed preserves
     # the coverage decisions and checkpoints of the trimmed-value evaluator.
     (
         "4145b94240c99079cebded1ebf6df6768ee217655543c409dd3c9e932130a63d"
         "5eb1a8994641346c5cb860c551a1365b0b4b78d991467cbad4d961e129df57b2"
-    ): (
-        "2a5fc881e0be523ffb82ed06cc3cbf77c0b558b8ee2489661b8e2b96a95b92dc"
-        "5dcbe34eb545ae3439a68918375d1ee2bdf21243f8e45fa0f16eff35b566c7b8"
-    ),
+    ): TRIMMED_VALUE_REVISION,
     # RAM caching changes compilation frequency only. Frozen parser output,
     # contributions and the persisted revision format remain compatible.
     (

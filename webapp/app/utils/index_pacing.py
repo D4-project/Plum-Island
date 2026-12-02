@@ -20,6 +20,7 @@ from app.utils.index_generations import (
     CONTROL,
     GenerationClient,
     file_lock,
+    read_json,
     write_json,
 )
 from app.utils.index_retry import retry_delay, transient_error
@@ -227,6 +228,9 @@ class PacedReconciliationWorker(ReconciliationWorker):
                         backfill_scan_ports(
                             self.raw, self.meili, self.load.wait, self._stopping
                         )
+                        if self.stopping:
+                            self._pause_after_backfill()
+                            return
                 if self.stopping:
                     return
                 super().run()
@@ -280,6 +284,25 @@ class PacedReconciliationWorker(ReconciliationWorker):
         if parent_pid and os.getppid() != int(parent_pid):
             self.stopping = True
         return self.stopping
+
+    def _pause_after_backfill(self):
+        """Mark existing active work paused under the worker lock, preserving its cursor."""
+        job = read_json(self.raw, "job", {})
+        if job.get("phase") in {
+            "planning",
+            "scanning",
+            "retagging",
+            "reparsing",
+            "catching_up",
+        }:
+            job.update(
+                phase="paused",
+                message="Stopped after checkpoint",
+                retry_at=0,
+                heartbeat=time.time(),
+            )
+            write_json(self.raw, "job", job)
+            self._stopped()
 
     def _record_backend_retry(self, delay):
         """Status is best effort; never overwrite an acknowledged publication."""
@@ -429,7 +452,7 @@ class PacedReconciliationWorker(ReconciliationWorker):
         exclusion = None
         missing = None
         try:
-            super().process_uid(uid)
+            return super().process_uid(uid)
         except ExcludedSource as error:
             exclusion = error.address
         except MeilisearchApiError as error:
@@ -445,6 +468,7 @@ class PacedReconciliationWorker(ReconciliationWorker):
             self.exclude_source(uid, exclusion)
         if missing is not None and not defer_missing_source(self.raw, self.job, uid):
             raise missing
+        return None
 
     def exclude_source(self, uid, address):
         """Count unindexed exclusions, preserving detached historical dates."""
