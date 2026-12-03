@@ -23,6 +23,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     Integer,
+    JSON,
     String,
     Boolean,
     DateTime,
@@ -140,6 +141,7 @@ class Bots(Model):
     masscan_ip_v6 = Column(String(45), nullable=True)
     masscan_ipv4 = Column(Boolean, nullable=False, default=False, server_default="0")
     masscan_ipv6 = Column(Boolean, nullable=False, default=False, server_default="0")
+    tool_versions = Column(JSON(none_as_null=True), nullable=True)
     supports_job_attempts = Column(
         Boolean, nullable=False, default=False, server_default="0"
     )

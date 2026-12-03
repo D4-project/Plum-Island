@@ -10,7 +10,7 @@ after completing the applicable release migration.
 
 | Installed version | Destination | Guide | Main data work |
 | --- | --- | --- | --- |
-| `v0.2610.0` | Current `main` (Unreleased) | [Upgrade from v0.2610.0](migration-v0.2610.0-to-main.md) | SQLite migrations through 39, including [report export checkpoints](migration-v0.2610.0-to-main.md#overlapping-report-exports) and [report-to-target lookup indexes](migration-v0.2610.0-to-main.md#report-to-target-lookup-indexes), plus the observed-tag catalogue backfill and security-role synchronization. |
+| `v0.2610.0` | Current `main` (Unreleased) | [Upgrade from v0.2610.0](migration-v0.2610.0-to-main.md) | SQLite migrations through 40, including [report export checkpoints](migration-v0.2610.0-to-main.md#overlapping-report-exports), [report-to-target lookup indexes](migration-v0.2610.0-to-main.md#report-to-target-lookup-indexes), and [agent tool versions](migration-v0.2610.0-to-main.md#agent-tool-versions), plus the observed-tag catalogue backfill and security-role synchronization. |
 | `v0.2604.0` | `v0.2610.0` | [Migration from v0.2604.0](migration-v0.2604.0-to-v0.2610.0.md) | SQL migrations 14–24, legacy IP-to-port conversion, certificate query/index migration. |
 | `v0.2606.0` | `v0.2610.0` | [Migration from v0.2606.0](migration-v0.2606.0-to-v0.2610.0.md) | SQL migrations 17–24, per-port smarthash deduplication with merged history, certificate query/index migration. No IP-to-port split. |
 

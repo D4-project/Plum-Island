@@ -66,6 +66,22 @@ from .utils.network_enrichment import request_network_refresh
 from .views import SearchFilterUnavailable, TargetsView, validate_profile_search_query
 
 
+class BotToolSchema(Schema):
+    """Optional executable metadata stored as display text."""
+
+    path = fields.String(
+        required=True,
+        validate=validate.Length(min=1, max=4096),
+    )
+    version = fields.String(validate=validate.Length(min=1, max=256))
+
+    @validates("path", "version")
+    def validate_display_line(self, value, **_kwargs):
+        """Reject blank lines and control characters in executable metadata."""
+        if not value.isprintable() or not value.strip():
+            raise ValidationError("Expected a single line of display text")
+
+
 class BotInfoSchema(Schema):
     """
     Schema for the BOT beaconing query
@@ -122,6 +138,12 @@ class BotInfoSchema(Schema):
         fields.String(validate=validate.OneOf(("nmap", "masscan"))),
         validate=validate.Length(max=2),
         metadata={"description": "Tools reported by the agent at startup"},
+    )
+    tool_versions = fields.Dict(
+        keys=fields.String(validate=validate.OneOf(("nmap", "masscan", "openssl"))),
+        values=fields.Nested(BotToolSchema),
+        allow_none=True,
+        validate=validate.Length(max=3),
     )
     masscan_ip = fields.String(allow_none=True)
     masscan_ip_v4 = fields.String(allow_none=True)
@@ -800,7 +822,7 @@ class Api(BaseApi):
     @safe
     def protocol(self):
         """Advertise support for scanner inventories without changing bot state."""
-        return self.response(200, tool_inventory=True)
+        return self.response(200, tool_inventory=True, tool_versions=True)
 
     @expose("/beacon", methods=["POST"])
     @safe
@@ -837,6 +859,7 @@ class Api(BaseApi):
         logger.debug("UID %s Beacon", botinfo.get("UID"))
 
         tools = botinfo.get("capabilities", ["nmap"])
+        tool_versions = botinfo.get("tool_versions")
         capabilities_reported = "capabilities" in botinfo
         families = botinfo.get("masscan_families")
         if families is None:
@@ -868,6 +891,7 @@ class Api(BaseApi):
             masscan_ip_v6=masscan_ip_v6,
             masscan_ipv4="ipv4" in families and "masscan" in tools,
             masscan_ipv6="ipv6" in families and "masscan" in tools,
+            tool_versions=tool_versions,
             supports_job_attempts=capabilities_reported,
         )
 
@@ -878,24 +902,26 @@ class Api(BaseApi):
         except IntegrityError:
             # We Update bot info, IP / Last Seen at each beacon.
             db.session.rollback()
+            update = {
+                Bots.last_seen: utcnow_naive(),
+                Bots.ip: botinfo.get("EXT_IP"),
+                Bots.device_model: botinfo.get("DEVICE_MODEL"),
+                Bots.agent_version: botinfo.get("AGENT_VERSION"),
+                Bots.system_version: botinfo.get("SYSTEM_VERSION"),
+                Bots.has_nmap: "nmap" in tools,
+                Bots.has_masscan: "masscan" in tools,
+                Bots.masscan_ip: legacy_masscan_ip,
+                Bots.masscan_ip_v4: masscan_ip_v4,
+                Bots.masscan_ip_v6: masscan_ip_v6,
+                Bots.masscan_ipv4: "ipv4" in families and "masscan" in tools,
+                Bots.masscan_ipv6: "ipv6" in families and "masscan" in tools,
+                Bots.supports_job_attempts: capabilities_reported,
+            }
+            if tool_versions is not None:
+                update[Bots.tool_versions] = tool_versions
             db.session.query(Bots).filter_by(uid=botinfo.get("UID")).update(
-                {
-                    Bots.last_seen: utcnow_naive(),
-                    Bots.ip: botinfo.get("EXT_IP"),
-                    Bots.device_model: botinfo.get("DEVICE_MODEL"),
-                    Bots.agent_version: botinfo.get("AGENT_VERSION"),
-                    Bots.system_version: botinfo.get("SYSTEM_VERSION"),
-                    Bots.has_nmap: "nmap" in tools,
-                    Bots.has_masscan: "masscan" in tools,
-                    Bots.masscan_ip: legacy_masscan_ip,
-                    Bots.masscan_ip_v4: masscan_ip_v4,
-                    Bots.masscan_ip_v6: masscan_ip_v6,
-                    Bots.masscan_ipv4: "ipv4" in families and "masscan" in tools,
-                    Bots.masscan_ipv6: "ipv6" in families and "masscan" in tools,
-                    Bots.supports_job_attempts: capabilities_reported,
-                },
-                synchronize_session="fetch",
-            )  # 'fetch' So SQLAlchemy keep correct session state
+                update, synchronize_session="fetch"
+            )
             db.session.commit()
             return self.response(200, message="ready")
 

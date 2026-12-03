@@ -367,3 +367,16 @@ In DEBUG logs, the existing `sndjob debug: commit` entry includes
 any lock wait. `after_claim_to_commit_ms` measures the time from the successful
 update's return through the commit. Compare these durations on reports with
 similar target counts.
+
+## Agent tool versions
+
+SQLite migration 40 adds a nullable inventory to Bot Status. An updated agent
+reports its Nmap, Masscan and OpenSSL paths and available versions when it
+registers. Existing agents can still register with their usual beacon.
+Restart an updated agent to refresh its inventory after upgrading its tools.
+
+On MySQL, add the column before restarting the updated Island:
+
+```sql
+ALTER TABLE bots ADD COLUMN tool_versions JSON NULL;
+```

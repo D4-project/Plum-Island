@@ -30,7 +30,14 @@ class BotInventoryTest(ProfileApiFixture):
 
     def configure_catalogue(self):
         """Provide the configure catalogue test fixture."""
+        class FixtureBotsView(views.BotsView):
+            """Use the production bot detail view with the fixture database."""
+
+            route_base = "/botsview"
+            datamodel = SQLAInterface(Bots)
+
         self.builder.add_api(apis.Api)
+        self.builder.add_view_no_menu(FixtureBotsView)
 
     def test_filtered_job_uses_existing_agent_contract(self):
         """Current filtered revision dispatches as an ordinary scanner job."""
@@ -133,6 +140,7 @@ class BotInventoryTest(ProfileApiFixture):
         protocol = self.client.get("/bot_api/protocol")
         self.assertEqual(protocol.status_code, 200)
         self.assertTrue(protocol.json["tool_inventory"])
+        self.assertTrue(protocol.json["tool_versions"])
         self.assertEqual(self.db.session.query(Bots).count(), 0)
         self.assertEqual(announce().status_code, 200)
         bot = self.db.session.query(Bots).filter_by(uid=payload["UID"]).one()
@@ -189,6 +197,79 @@ class BotInventoryTest(ProfileApiFixture):
         self.db.session.refresh(bot)
         self.assertEqual((bot.has_nmap, bot.has_masscan), (True, False))
 
+    def test_tool_versions_are_optional_on_beacon_and_visible_on_the_bot(self):
+        """Preserve legacy beacons, refresh versions and escape the detail view."""
+        key = "0123456789abcdef" + "1" * 64
+        self.db.session.add(
+            ApiKeys(
+                keyidx=key[:16], key=generate_password_hash(key), description="test"
+            )
+        )
+        self.db.session.commit()
+        payload = {
+            "UID": str(uuid.uuid4()),
+            "AGENT_KEY": key,
+            "EXT_IP": "93.184.216.34",
+            "DEVICE_MODEL": "fixture",
+            "SYSTEM_VERSION": "fixture",
+            "AGENT_VERSION": "fixture",
+        }
+        self.enterContext(patch.object(apis, "get_country", return_value="LU"))
+        self.assertEqual(
+            self.client.post("/bot_api/beacon", json=payload).status_code, 200
+        )
+        bot = self.db.session.query(Bots).filter_by(uid=payload["UID"]).one()
+        self.assertIsNone(bot.tool_versions)
+        versions = {
+            "nmap": {"path": "/snap/bin/nmap", "version": "Nmap version 7.993"},
+            "masscan": {"path": "/usr/bin/masscan"},
+            "openssl": {"path": "/usr/bin/openssl", "version": "OpenSSL 3.5.5 <em>"},
+        }
+        initial = dict(payload, UID=str(uuid.uuid4()), tool_versions=versions)
+        self.assertEqual(
+            self.client.post("/bot_api/beacon", json=initial).status_code, 200
+        )
+        initial_bot = self.db.session.query(Bots).filter_by(uid=initial["UID"]).one()
+        self.assertEqual(initial_bot.tool_versions, versions)
+        self.assertEqual(
+            self.client.post(
+                "/bot_api/beacon", json=dict(payload, tool_versions=versions)
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/bot_api/beacon", json=payload).status_code, 200
+        )
+        self.db.session.refresh(bot)
+        self.assertEqual(bot.tool_versions, versions)
+        admin = self.builder.sm.find_user(username="Admin")
+        with self.client.session_transaction() as session:
+            session["_user_id"] = admin.get_id()
+        response = self.client.get(f"/botsview/show/{bot.id}")
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        self.assertIn("Tool versions", page)
+        for item in (
+            "/snap/bin/nmap",
+            "Nmap version 7.993",
+            "/usr/bin/masscan",
+            "/usr/bin/openssl",
+            "OpenSSL 3.5.5 &lt;em&gt;",
+        ):
+            self.assertIn(item, page)
+        self.assertNotIn("OpenSSL 3.5.5 <em>", page)
+
+        invalid = dict(payload, tool_versions={"nmap": {"path": "/bin/nmap\nother"}})
+        self.assertEqual(
+            self.client.post("/bot_api/beacon", json=invalid).status_code, 400
+        )
+        replacement = dict(payload, tool_versions={"nmap": {"path": "/usr/bin/nmap"}})
+        self.assertEqual(
+            self.client.post("/bot_api/beacon", json=replacement).status_code, 200
+        )
+        self.db.session.refresh(bot)
+        self.assertEqual(bot.tool_versions, replacement["tool_versions"])
+
     def test_migration_preserves_old_bot_and_can_be_replayed(self):
         """Verify migration preserves old bot and can be replayed."""
         directory = Path(__file__).resolve().parents[1] / "webapp/sql_upd"
@@ -208,6 +289,22 @@ class BotInventoryTest(ProfileApiFixture):
             source_migration(conn)
             source_migration(conn)
             self.assertIsNone(conn.execute("SELECT masscan_ip FROM bots").fetchone()[0])
+            versions_migration = runpy.run_path(str(next(directory.glob("40_*.py"))))[
+                "migrate"
+            ]
+            versions_migration(conn)
+            self.assertIsNone(
+                conn.execute("SELECT tool_versions FROM bots").fetchone()[0]
+            )
+            versions = {"nmap": {"path": "/usr/bin/nmap"}}
+            conn.execute("UPDATE bots SET tool_versions=?", (json.dumps(versions),))
+            versions_migration(conn)
+            self.assertEqual(
+                json.loads(
+                    conn.execute("SELECT tool_versions FROM bots").fetchone()[0]
+                ),
+                versions,
+            )
 
     def test_dispatcher_skips_incompatible_higher_priority_job(self):
         """Verify dispatcher skips incompatible higher priority job."""

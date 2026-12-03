@@ -3922,6 +3922,24 @@ class TargetsView(ModelView):
         return self.render_template("bulk_targetsview.html", form=form, results=results)
 
 
+def _format_bot_tool_versions(inventory):
+    """Display paths and version banners as escaped text."""
+    lines = []
+    for tool, label in (
+        ("nmap", "Nmap"),
+        ("masscan", "Masscan"),
+        ("openssl", "OpenSSL"),
+    ):
+        details = (inventory or {}).get(tool)
+        if not details:
+            continue
+        line = Markup("{} <code>{}</code>").format(label, details["path"])
+        if details.get("version"):
+            line += Markup(" — {}").format(details["version"])
+        lines.append(line)
+    return Markup("<br>").join(lines) if lines else "Unavailable"
+
+
 class BotsView(ModelView):
     """
     This class implements the GUI for bots view
@@ -3938,7 +3956,10 @@ class BotsView(ModelView):
         "active",
         "last_seen",
     ]
-    label_columns = {"reported_tools_html": "Tools"}
+    label_columns = {"reported_tools_html": "Tools", "tool_versions": "Tool versions"}
+    formatters_columns = {"tool_versions": _format_bot_tool_versions}
+    add_exclude_columns = ["tool_versions"]
+    search_exclude_columns = ["tool_versions"]
     edit_columns = ["active"]
 
 
