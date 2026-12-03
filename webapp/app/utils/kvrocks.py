@@ -29,6 +29,13 @@ logger = logging.getLogger("flask_appbuilder")
 HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9a-z]+$")
 
 
+def _scan_matching_keys(client, pattern, count, predicate):
+    """Filter managed keys before ownership lookups and legacy keys after SCAN."""
+    if isinstance(client, GenerationClient):
+        return client.scan_iter(match=pattern, count=count, predicate=predicate)
+    return filter(predicate, client.scan_iter(match=pattern, count=count))
+
+
 class KVrocksIndexer:
     """Manage Kvrocks search indexes and document metadata."""
 
@@ -192,10 +199,8 @@ class KVrocksIndexer:
         client = self.r
         if isinstance(client, GenerationClient):
             field_prefix = f"{field}:"
-            keys = client.scan_iter(
-                match=pattern,
-                count=count,
-                predicate=lambda key: key.startswith(field_prefix),
+            keys = _scan_matching_keys(
+                client, pattern, count, lambda key: key.startswith(field_prefix)
             )
         else:
             keys = client.scan_iter(match=pattern, count=count)
@@ -710,10 +715,7 @@ class KVrocksIndexer:
             return self.ptr_value_matches(key[4:], value, modifier)
 
         batch_size = self.PTR_BATCH_SIZE
-        if isinstance(client, GenerationClient):
-            keys = client.scan_iter(match=pattern, count=batch_size, predicate=matches)
-        else:
-            keys = filter(matches, client.scan_iter(match=pattern, count=batch_size))
+        keys = _scan_matching_keys(client, pattern, batch_size, matches)
         pipe = client.pipeline(transaction=False)
         result = set()
         while batch := list(islice(keys, batch_size)):

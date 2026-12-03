@@ -5,31 +5,26 @@ import copy
 import logging
 import re
 import shlex
-import sys
 import time
 import unittest
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-# pylint: disable=missing-function-docstring,protected-access
+try:
+    from .search_test_paths import ROOT
+except ImportError:
+    from search_test_paths import ROOT
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "webapp/app/utils"))
-from kvrocks import KVrocksIndexer  # pylint: disable=wrong-import-position
-from index_generations import (  # pylint: disable=wrong-import-position
-    GenerationClient,
-    generation_prefix,
-)
-from search_query import compile_query  # pylint: disable=wrong-import-position
-from search_plan import CandidatePlanner  # pylint: disable=wrong-import-position
+from index_generations import GenerationClient, generation_prefix
+from kvrocks import KVrocksIndexer
+from search_debug import debug_requested, profile_search_page
 from search_limit import LimitedIPSearch, split_result_limit
-from search_timestamps import search_timestamps  # pylint: disable=wrong-import-position
-from search_debug import (  # pylint: disable=wrong-import-position
-    debug_requested,
-    profile_search_page,
-)
+from search_plan import CandidatePlanner
+from search_query import compile_query
+from search_timestamps import search_timestamps
+
+# pylint: disable=missing-function-docstring,protected-access
 
 
 class MemoryPipeline:
@@ -158,9 +153,11 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
             for uid, score in rows
             if score >= minimum and (score < upper or score == upper and not exclusive)
         ]
-        return selected[start : start + num]
+        page = selected[start : start + num]
+        return page if withscores else [uid for uid, _ in page]
 
     def sscan_iter(self, key, count=10):
+        self.direct_reads.append(("sscan", key, count))
         return iter(self.sets.get(key, ()))
 
     def execute_command(self, command, key, *args):
@@ -345,6 +342,77 @@ class SearchMatchingTest(unittest.TestCase):
             indexer.get_indexed_values("tag", prefix="product:n"),
             ["product:nginx-edge"],
         )
+
+    def test_legacy_indexed_suggestions_preserve_limit_and_deduplication(self):
+        indexer = make_indexer(
+            {
+                "tag:product:nginx": {"u1"},
+                "tag:product:nginx-extra": {"u2"},
+                "tag:vendor:nginx": {"u3"},
+            }
+        )
+        indexer.r.scan_keys = [
+            "tag:product:nginx",
+            "tag:product:nginx",
+            "tag:product:nginx-extra",
+            "tag:vendor:nginx",
+        ]
+        self.assertEqual(
+            indexer.get_indexed_values(" TAG ", prefix="PRODUCT:", limit=2),
+            ["product:nginx", "product:nginx-extra"],
+        )
+        self.assertEqual(indexer.r.scans, [("tag:product:*", 2)])
+
+    def test_ptr_patterns_preserve_legacy_and_managed_visibility(self):
+        active = generation_prefix("active")
+        parent = generation_prefix("parent")
+        primary = "ptr:mx.example.org"
+        inherited = "ptr:service.mx.example.org"
+        tombstone = "ptr:mx.old.example.org"
+        other = "ptr:unrelated.example.org"
+        indexer = make_indexer(
+            {
+                primary: {"current"},
+                inherited: {"inherited"},
+                tombstone: {"old"},
+                other: {"other"},
+            }
+        )
+        self.assertEqual(indexer.get_ptr_uids("ptr.bg", "mx"), {"current", "old"})
+        self.assertEqual(
+            indexer.get_ptr_uids("ptr.lk", "mx"), {"current", "inherited", "old"}
+        )
+
+        store = MemoryClient(
+            {
+                active + primary: {"current"},
+                parent + primary: {"superseded"},
+                parent + inherited: {"inherited"},
+                parent + tombstone: {"old"},
+                parent + other: {"other"},
+                GenerationClient.owned("active"): {primary, tombstone},
+                GenerationClient.owned("parent"): {
+                    primary,
+                    inherited,
+                    tombstone,
+                    other,
+                },
+            }
+        )
+        client = GenerationClient(store, "active")
+        client._chain = ["active", "parent"]
+        indexer.r = client
+        self.assertEqual(indexer.get_ptr_uids("ptr.bg", "mx"), {"current"})
+        self.assertEqual(indexer.get_ptr_uids("ptr.lk", "mx"), {"current", "inherited"})
+        ownership_checks = {
+            key
+            for _, commands in store.batches
+            for command, _, *keys in commands
+            if command in {"member", "members"}
+            for key in keys
+        }
+        self.assertIn(inherited, ownership_checks)
+        self.assertNotIn(other, ownership_checks)
 
     def test_duplicate_scan_keys_missing_sets_and_no_matches(self):
         indexer = sample_indexer()
@@ -795,6 +863,7 @@ class SearchConsumerTest(unittest.TestCase):
             ],
             [("zrev", 400, 50, 32), ("zrev", 400, 400, 64)],
         )
+        self.assertIn(("sscan", "ip:5.5.5.1", 256), self.indexer.r.direct_reads)
         self.assertFalse(limited["pagination"]["has_more"])
 
     def test_query_limit_export_preserves_date_overlap_and_missing_results(self):

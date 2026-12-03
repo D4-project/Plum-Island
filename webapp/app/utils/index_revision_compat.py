@@ -13,6 +13,14 @@ TRIMMED_VALUE_REVISION = (
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Sharing the pattern scan dispatch preserves matching and stored coverage.
+    (
+        "65190a13e51d9ff705d0084163adc4d4ba8d2441a46279abc01fc55c5a26ce94"
+        "91deaecf6ff4801ea0953d6052264b3ae581bbdadad1495721f5ad281f31c314"
+    ): (
+        "c7f71270c04631abe0364e6994b0dc1ab94602780f4209162d41d84d4bcedfd5b3"
+        "52305c66e21f2bf5de7fc2e10e13d3727fb32022abb9786ebb279ce550da84"
+    ),
     # Reading already indexed requested names does not change document coverage.
     (
         "77156c54bf343a13d59111f7e28c1cc78ac51a33333518db2a639ae2ca6e0837"
