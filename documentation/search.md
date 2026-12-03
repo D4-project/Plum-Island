@@ -398,6 +398,21 @@ the selected range. These scopes differ for documents spanning the entire range.
 
 ## Result loading
 
+Add `limit:N` to stop a structured search after N distinct IP rows across all
+pages. For example, `banner.bg:"RFB 0" since:30 limit:25` returns up to 25
+matching IPs in the usual newest-first order. With an explicit limit the UI
+loads additional pages automatically until reaching the limit or the end of the
+range. Several matching observations from one IP count once. The limit also
+applies to exports, reports and the Discovery search API. An export uses its
+usual interval-overlap date scope.
+Without the keyword, paging can continue to the end of the selected dates.
+Use one positive integer outside Boolean groups.
+
+To get a full total, call the Discovery or Plum-Virion `count` operation with
+`{"query":"port:443 AND tag:proto:tls"}`. Omit `limit:N` for this use. The
+response counts each matching IP once and reports how many observations matched.
+Large counts can be polled by ID. [Discovery API guide](discovery.md)
+
 The UI starts with a one-day window and renders each response immediately, even
 when fewer than 100 IPs match. It widens empty windows and continues until 100 IPs
 are displayed or the range is exhausted. Each response waits for its window's
@@ -405,7 +420,7 @@ query evaluation and metadata reads to finish.
 Timestamp metadata is read only for matching UIDs belonging to each candidate IP;
 unrelated historical documents are excluded before those reads. IP detail pages
 retain history within the selected requested-hostname group.
-Exports run on the full filtered result set, not only on the currently visible results.
+Exports apply the query to the full date range and respect any explicit `limit:N`.
 
 ### Resolved CSV export
 

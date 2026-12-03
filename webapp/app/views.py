@@ -99,6 +99,7 @@ from .utils.scanner_reports import display_scripts
 from .utils.ptr_index import read_latest_ptrs, read_ptr_history
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
 from .utils.search_debug import profile_search_page
+from .utils.search_limit import LimitedIPSearch, split_result_limit
 from .utils.search_query import (
     compile_query,
     iter_criteria,
@@ -1583,10 +1584,8 @@ class KVSearchView(BaseView):
                 indexer = KVrocksIndexer(
                     db.app.config["KVROCKS_HOST"], db.app.config["KVROCKS_PORT"]
                 )
-                criteria, valid, _error = KVSearchView().parse_query(
-                    state["query"],
-                    allow_since_directive=True,
-                    allow_debug_directive=True,
+                criteria, valid, _error, _limit = KVSearchView().parse_search_query(
+                    state["query"]
                 )
                 if not valid:
                     raise ValueError("Invalid search query")
@@ -1827,11 +1826,12 @@ class KVSearchView(BaseView):
         ]
 
     @classmethod
-    def _search_suggestion_keywords(cls):
+    def _search_suggestion_keywords(cls, *, result_limits=False):
         """Expose parser fields and separately handled directives to the UI."""
-        return sorted(
-            set(cls.search_keywords()) | {"http_headval", cls.SINCE_PREFIX[:-1]}
-        )
+        keywords = set(cls.search_keywords()) | {"http_headval", cls.SINCE_PREFIX[:-1]}
+        if result_limits:
+            keywords.add("limit")
+        return sorted(keywords)
 
     def parse_query_group(self, query, *, for_tag_rule=False):
         """Validate one AND-only group using the shared field catalogue."""
@@ -1996,6 +1996,15 @@ class KVSearchView(BaseView):
             parse_group, query, allow_since_directive, allow_debug_directive
         )
 
+    def parse_search_query(self, query):
+        """Compile a Search Scans query with its optional total row limit."""
+        try:
+            predicates, cap = split_result_limit(query)
+        except ValueError as error:
+            return [], False, f"Invalid query syntax: {error}", None
+        criteria, valid, error = self.parse_query(predicates, True, True)
+        return criteria, valid, error, cap
+
     @prioritized_search
     def execute_search(self, query, from_ts=None, to_ts=None):
         """
@@ -2023,22 +2032,26 @@ class KVSearchView(BaseView):
                 "time_range": {},
             }
 
-        criteria_groups, status, msg_error = self.parse_query(
-            query, allow_since_directive=True, allow_debug_directive=True
-        )
+        criteria_groups, status, msg_error, cap = self.parse_search_query(query)
         results_ip = {}
         timestamp_array = {}
 
         if status:
-            time_uids = indexer.get_uids_by_time_range(
-                time_range["from_ts"], time_range["to_ts"]
-            )
-            uids = list(
-                self._get_matching_uids(indexer, criteria_groups).intersection(
+            if cap is None:
+                time_uids = indexer.get_uids_by_time_range(
+                    time_range["from_ts"], time_range["to_ts"]
+                )
+                uids = self._get_matching_uids(indexer, criteria_groups).intersection(
                     time_uids
                 )
-            )
-            results_ip = indexer.get_ip_from_uids(uids)
+                results_ip = indexer.get_ip_from_uids(uids)
+            else:
+                results_ip = LimitedIPSearch(
+                    indexer,
+                    criteria_groups,
+                    (time_range["from_ts"], time_range["to_ts"]),
+                    overlap=True,
+                ).select(cap)
             timestamp_array = self._build_timestamp_array(indexer, results_ip)
             requested_hostname_array = self._build_requested_hostname_array(
                 indexer, results_ip
@@ -2072,7 +2085,7 @@ class KVSearchView(BaseView):
             "time_range": time_range,
             "pagination": {
                 "offset": 0,
-                "limit": None,
+                "limit": cap,
                 "returned": returned_results,
                 "total": returned_results,
                 "has_more": False,
@@ -2100,7 +2113,6 @@ class KVSearchView(BaseView):
         start_time = time.time()
         query = query or ""
         limit = limit or self.SEARCH_PAGE_LIMIT
-        probe_limit = limit + 1
         seen_ips = set(seen_ips or [])
         try:
             window_days = max(1, min(int(window_days or 1), 4096))
@@ -2132,9 +2144,9 @@ class KVSearchView(BaseView):
                 "pagination": {},
             }
 
-        criteria_groups, status, msg_error = self.parse_query(
-            query, allow_since_directive=True, allow_debug_directive=True
-        )
+        criteria_groups, status, msg_error, cap = self.parse_search_query(query)
+        remaining = max(0, cap - len(seen_ips)) if cap is not None else None
+        probe_limit = min(limit + 1, remaining) if remaining is not None else limit + 1
         results_ip = {}
         timestamp_array = {}
         requested_hostname_array = {}
@@ -2152,7 +2164,7 @@ class KVSearchView(BaseView):
         if _diagnostics:
             _diagnostics.checkpoint("parse_and_dates")
             _diagnostics.counts.update(seen_ips=len(seen_ips), limit=limit)
-        if status and cursor_ts >= time_range["from_ts"]:
+        if status and probe_limit and cursor_ts >= time_range["from_ts"]:
             current_to = cursor_ts
             current_from = max(
                 current_to - window_seconds + 1,
@@ -2162,22 +2174,32 @@ class KVSearchView(BaseView):
                 1,
                 int((current_to - current_from) / self.SEARCH_WINDOW_SECONDS) + 1,
             )
-            window_uids = indexer.get_uids_by_last_seen_range(current_from, current_to)
+            if cap is None:
+                window_uids = indexer.get_uids_by_last_seen_range(
+                    current_from, current_to
+                )
+                if _diagnostics:
+                    _diagnostics.checkpoint("time_scope")
+                    _diagnostics.counts["window_uids"] = len(window_uids)
+                page_uids = self._get_matching_uids(
+                    indexer,
+                    criteria_groups,
+                    scoped_uids=window_uids,
+                    diagnostics=_diagnostics,
+                )
+                if _diagnostics:
+                    _diagnostics.checkpoint("criteria")
+                    _diagnostics.counts["matched_uids"] = len(page_uids)
+                day_ip_map = indexer.get_ip_from_uids(page_uids)
+            else:
+                day_ip_map = LimitedIPSearch(
+                    indexer,
+                    criteria_groups,
+                    (current_from, current_to),
+                    diagnostics=_diagnostics,
+                ).select(probe_limit, seen_ips)
             if _diagnostics:
-                _diagnostics.checkpoint("time_scope")
                 _diagnostics.window.update(from_ts=current_from, to_ts=current_to)
-                _diagnostics.counts["window_uids"] = len(window_uids)
-            page_uids = self._get_matching_uids(
-                indexer,
-                criteria_groups,
-                scoped_uids=window_uids,
-                diagnostics=_diagnostics,
-            )
-            if _diagnostics:
-                _diagnostics.checkpoint("criteria")
-                _diagnostics.counts["matched_uids"] = len(page_uids)
-            day_ip_map = indexer.get_ip_from_uids(page_uids)
-            if _diagnostics:
                 _diagnostics.checkpoint("uid_to_ip")
                 _diagnostics.counts["candidate_ips"] = len(day_ip_map)
             day_timestamps = self._build_timestamp_array(indexer, day_ip_map)
@@ -2210,13 +2232,6 @@ class KVSearchView(BaseView):
             if _diagnostics:
                 _diagnostics.checkpoint("sort_and_select")
                 _diagnostics.counts["probe_ips"] = len(results_ip)
-            requested_hostname_array = self._build_requested_hostname_array(
-                indexer, results_ip
-            )
-            if _diagnostics:
-                _diagnostics.checkpoint("requested_hostnames")
-
-        processingtimems = (time.time() - start_time) * 1000
         has_more = bool(status and not exhausted)
         if status and len(results_ip) > limit:
             displayed_ips = list(results_ip)[:limit]
@@ -2226,7 +2241,15 @@ class KVSearchView(BaseView):
             }
         returned_results = len(results_ip) if status else 0
         shown_count = len(seen_ips) + returned_results
+        if cap is not None and shown_count >= cap:
+            has_more = False
+            next_cursor = None
+        if results_ip:
+            requested_hostname_array = self._build_requested_hostname_array(
+                indexer, results_ip
+            )
         if _diagnostics:
+            _diagnostics.checkpoint("requested_hostnames")
             _diagnostics.counts["returned_ips"] = returned_results
 
         return {
@@ -2235,7 +2258,7 @@ class KVSearchView(BaseView):
             "timestamps": timestamp_array if status else {},
             "requested_hostnames": requested_hostname_array if status else {},
             "msg_error": msg_error or "",
-            "processingTimeMs": processingtimems,
+            "processingTimeMs": (time.time() - start_time) * 1000,
             "uid_count": count_objects.get("uid_count"),
             "ip_count": count_objects.get("ip_count"),
             "time_range": time_range,
@@ -2243,6 +2266,7 @@ class KVSearchView(BaseView):
                 "limit": limit,
                 "returned": returned_results,
                 "shown": shown_count,
+                "result_limit": cap,
                 "has_more": has_more,
                 "next_cursor": next_cursor,
                 "scanned_days": scanned_days,
@@ -2515,9 +2539,7 @@ class KVSearchView(BaseView):
         }
         query = payload.get("query")
         if isinstance(query, str) and 0 < len(query) <= 2048:
-            criteria, valid, _error = self.parse_query(
-                query, allow_since_directive=True, allow_debug_directive=True
-            )
+            criteria, valid, _error, _limit = self.parse_search_query(query)
             if valid:
                 labels = {
                     uid
@@ -2556,8 +2578,8 @@ class KVSearchView(BaseView):
         time_range, time_status, time_error = self._resolve_time_range(
             payload.get("from_ts"), payload.get("to_ts"), query=query
         )
-        criteria_groups, query_status, query_error = self.parse_query(
-            query, allow_since_directive=True, allow_debug_directive=True
+        criteria_groups, query_status, query_error, _limit = self.parse_search_query(
+            query
         )
         if not time_status or not query_status:
             return jsonify({"error": time_error or query_error or "Invalid query"}), 400
@@ -2761,7 +2783,7 @@ class KVSearchView(BaseView):
         if not isinstance(payload, dict) or not isinstance(payload.get("q"), str):
             return jsonify(error="Missing query"), 400
         query = payload["q"].strip()
-        _, valid, error = self.parse_query(query, True, True)
+        _, valid, error, _limit = self.parse_search_query(query)
         if not valid:
             return jsonify(error=error or "Invalid query"), 400
         time_range, valid, error = self._resolve_time_range(
@@ -2959,7 +2981,7 @@ class KVSearchView(BaseView):
             total_scan_count=count_objects.get("uid_count", 0),
             tag_catalogue=tag_catalogue,
             tag_catalogue_error=tag_catalogue_error,
-            search_keywords=self._search_suggestion_keywords(),
+            search_keywords=self._search_suggestion_keywords(result_limits=True),
         )
 
 

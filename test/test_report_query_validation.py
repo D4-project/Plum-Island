@@ -38,6 +38,7 @@ class ReportQueryValidationTest(unittest.TestCase):
         """IPv4/IPv6, quotes, repeated terms and Boolean operators remain valid."""
         queries = [
             "domain:lhc.lu or domain_requested:lcsf.lu or net:a02:6f00:c8::/48",
+            'banner.bg:"RFB 0" AND limit:25',
             "net:31.22.120.208/28 or ip:2001:db8::1",
             "tag:type:firewall AND NOT tag:vendor:example",
             "port:443 port:443 or port:80",

@@ -24,6 +24,7 @@ from index_generations import (  # pylint: disable=wrong-import-position
 )
 from search_query import compile_query  # pylint: disable=wrong-import-position
 from search_plan import CandidatePlanner  # pylint: disable=wrong-import-position
+from search_limit import LimitedIPSearch, split_result_limit
 from search_timestamps import search_timestamps  # pylint: disable=wrong-import-position
 from search_debug import (  # pylint: disable=wrong-import-position
     debug_requested,
@@ -51,6 +52,9 @@ class MemoryPipeline:
     def scard(self, key):
         self.commands.append(("count", key))
 
+    def zscore(self, key, uid):
+        self.commands.append(("score", key, uid))
+
     def get(self, key):
         self.commands.append(("string", key))
 
@@ -77,6 +81,8 @@ class MemoryPipeline:
                 result = set(self.client.sets.get(key, set()))
             elif kind == "count":
                 result = len(self.client.sets.get(key, set()))
+            elif kind == "score":
+                result = self.client.sorted_sets.get(key, {}).get(args[0])
             elif kind == "hash":
                 result = dict(self.client.hashes.get(key, {}))
             elif kind == "member":
@@ -102,6 +108,7 @@ class MemoryPipeline:
             "strings": "MGET",
             "hash": "HGETALL",
             "count": "SCARD",
+            "score": "ZSCORE",
             "member": "SISMEMBER",
             "members": "SMISMEMBER",
             "fields": "HMGET",
@@ -136,6 +143,25 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
 
     def zrangebyscore(self, key, minimum, maximum):
         return self.execute_command("ZRANGEBYSCORE", key, minimum, maximum)
+
+    def zrevrangebyscore(self, key, maximum, minimum, *, start, num, withscores):
+        self.direct_reads.append(("zrev", maximum, minimum, num))
+        exclusive = str(maximum).startswith("(")
+        upper = float(str(maximum).lstrip("("))
+        rows = sorted(
+            self.sorted_sets[key].items(),
+            key=lambda row: (row[1], row[0]),
+            reverse=True,
+        )
+        selected = [
+            (uid, score)
+            for uid, score in rows
+            if score >= minimum and (score < upper or score == upper and not exclusive)
+        ]
+        return selected[start : start + num]
+
+    def sscan_iter(self, key, count=10):
+        return iter(self.sets.get(key, ()))
 
     def execute_command(self, command, key, *args):
         """Same dispatch point used by the real protocol client."""
@@ -644,6 +670,7 @@ def isolated_search_view(indexer):
         "parse_query_group",
         "_parse_query_group_with_not",
         "parse_query",
+        "parse_search_query",
         "_parse_http_headval_term",
         "_get_matching_uids",
         "execute_search",
@@ -667,6 +694,8 @@ def isolated_search_view(indexer):
         "compile_query": compile_query,
         "partial": partial,
         "CandidatePlanner": CandidatePlanner,
+        "split_result_limit": split_result_limit,
+        "LimitedIPSearch": LimitedIPSearch,
         "search_timestamps": search_timestamps,
         "logger": logging.getLogger(__name__),
         "KVrocksIndexer": lambda *_args: indexer,
@@ -721,6 +750,104 @@ class SearchConsumerTest(unittest.TestCase):
         client.hashes[f"doc:{uid}"] = {"ip": ip, "first_seen": first, "last_seen": last}
         client.sorted_sets.setdefault("first_seen_index", {})[uid] = first
         client.sorted_sets.setdefault("last_seen_index", {})[uid] = last
+
+    def test_query_limit_stops_at_distinct_ips_across_windows_and_pages(self):
+        self.add_doc("older", "7.7.7.7", 50, 180, "nginx", "443")
+        query = "port:443 limit:2"
+        first = self.view.execute_search_page(query, 0, 300, limit=1)
+        self.assertEqual(list(first["results"]), ["9.9.9.9"])
+        self.assertTrue(first["pagination"]["has_more"])
+        final = self.view.execute_search_page(
+            query, 0, 300, seen_ips=first["results"], limit=1
+        )
+        self.assertEqual(list(final["results"]), ["8.8.8.8"])
+        self.assertFalse(final["pagination"]["has_more"])
+        self.assertIsNone(final["pagination"]["next_cursor"])
+        self.add_doc("recent", "6.6.6.6", 40, 100000, "nginx", "443")
+        first = self.view.execute_search_page(query, 0, 100000)
+        self.assertEqual(list(first["results"]), ["6.6.6.6"])
+        final = self.view.execute_search_page(
+            query,
+            0,
+            100000,
+            cursor_ts=first["pagination"]["next_cursor"],
+            seen_ips=first["results"],
+        )
+        self.assertEqual(list(final["results"]), ["1.1.1.1"])
+        self.assertFalse(final["pagination"]["has_more"])
+
+    def test_query_limit_breaks_ties_and_preserves_history_without_older_scan(self):
+        for i in range(1, 80):
+            self.add_doc(f"tie{i}", f"5.5.5.{i}", 100, 400, "nginx", "443")
+        self.add_doc("other", "5.5.5.1", 50, 100, "nginx", "443")
+        full = self.view.execute_search_page("port:443", 50, 400)["results"]
+        limited = self.view.execute_search_page("port:443 AND LIMIT:1", 50, 400)
+        self.assertEqual(list(limited["results"]), list(full)[:1])
+        self.assertEqual(set(limited["results"]["5.5.5.1"]), {"tie1", "other"})
+        self.assertEqual(
+            [
+                r
+                for r in self.indexer.r.direct_reads
+                if isinstance(r, tuple) and r[0] == "zrev"
+            ],
+            [("zrev", 400, 50, 32), ("zrev", 400, 400, 64)],
+        )
+        self.assertFalse(limited["pagination"]["has_more"])
+
+    def test_query_limit_export_preserves_date_overlap_and_missing_results(self):
+        for query in (
+            "port:443",
+            "http_server.bg:nginx",
+            "port:443 AND NOT http_server:apache",
+        ):
+            full = self.view.execute_search(query, 200, 300)["results"]
+            limited = self.view.execute_search(query + " limit:1", 200, 300)["results"]
+            self.assertEqual(list(limited), list(full)[:1])
+            self.assertEqual(
+                set(next(iter(limited.values()))), set(next(iter(full.values())))
+            )
+        missing = self.view.execute_search_page("port:999 limit:3", 0, 300)
+        self.assertEqual(missing["results"], {})
+        self.assertFalse(missing["pagination"]["has_more"])
+
+    def test_limit_probes_large_tag_and_banner_sets_and_reuses_prefix(self):
+        client = self.indexer.r
+        unrelated = {f"outside-{i}" for i in range(500)}
+        client.sets["tag:proto:vnc"] = unrelated | {"u1"}
+        client.sets["banner:rfb 003.008"] = unrelated | {"u1"}
+        for i in range(70):
+            uid = f"recent-{i}"
+            self.add_doc(uid, f"5.5.5.{i}", 300, 400, "other", "80")
+            client.sets["tag:proto:vnc"].add(uid)
+        query = 'tag:proto:vnc banner.bg:"RFB 0" limit:1'
+        result = self.view.execute_search_page(query, 0, 400)
+        self.assertEqual(list(result["results"]), ["8.8.8.8"])
+        self.assertNotIn("tag:proto:vnc", client.direct_reads)
+        self.assertNotIn("banner:rfb 003.008", client.direct_reads)
+        self.assertEqual(client.scans.count(("banner:rfb 0*", None)), 1)
+
+    def test_total_limit_is_a_search_directive(self):
+        valid = 'http_title:"text limit:0" OR port:443 since:7 AND LIMIT:25'
+        _, ok, error, cap = self.view.parse_search_query(valid)
+        self.assertTrue(ok, error)
+        self.assertEqual(cap, 25)
+        for query in (
+            "limit:0",
+            "limit:-1",
+            "limit:hi",
+            "limit:２",
+            "limit:1 limit:2",
+            "OR limit:1",
+            "NOT limit:5",
+            "(limit:3)",
+            "limit:3 AND",
+        ):
+            with self.subTest(query=query):
+                self.assertFalse(self.view.parse_search_query("port:443 " + query)[1])
+        self.assertFalse(self.view.parse_search_query("limit:4")[1])
+        self.assertFalse(
+            self.view.parse_query("port:443 limit:4", for_tag_rule=True)[1]
+        )
 
     def test_or_and_case_normalization_and_same_ip_separation(self):
         full = self.view.execute_search(

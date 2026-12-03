@@ -153,6 +153,20 @@ class UiThemeTest(TestCase):
                         app.jinja_env.get_template("appbuilder/navbar.html")
 
     @skipUnless(shutil.which("node"), "Node.js required for UI checks")
+    def test_search_result_limit_in_both_themes(self):
+        """Check total limits and the usual Load more button in both templates."""
+        for theme in ("standard", "plum"):
+            with self.subTest(theme=theme):
+                subprocess.run(
+                    [shutil.which("node"), str(ROOT / "test/search_limit_ui.js")],
+                    env=dict(os.environ, PLUM_TEST_THEME=theme),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+    @skipUnless(shutil.which("node"), "Node.js required for UI checks")
     def test_plum_template_interactions(self):
         """Run the same interaction checks against the isolated Plum templates."""
         environment = dict(os.environ, PLUM_TEST_THEME="plum")

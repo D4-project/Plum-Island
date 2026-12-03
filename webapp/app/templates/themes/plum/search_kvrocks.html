@@ -1314,14 +1314,14 @@ async function runSearchPage(cursorTs, append) {
         }
         errorDiv.innerHTML = '';
 
-        let addedThisRun = 0;
+        let targetCount = renderedCount + SEARCH_PAGE_SIZE;
         let hasMore = true;
         let totalProcessingTime = 0;
         let scannedDays = 0;
         let lastData = null;
 
-        while (addedThisRun < SEARCH_PAGE_SIZE && hasMore) {
-            const remaining = SEARCH_PAGE_SIZE - addedThisRun;
+        while (renderedCount < targetCount && hasMore) {
+            const remaining = Math.min(SEARCH_PAGE_SIZE, targetCount - renderedCount);
             const cursorBefore = nextCursor;
             const params = buildSearchParams(
                 query,
@@ -1341,6 +1341,7 @@ async function runSearchPage(cursorTs, append) {
             searchId = data.search_id || searchId;
 
             const pagination = data.pagination || {};
+            if (pagination.result_limit) targetCount = pagination.result_limit;
             totalProcessingTime += Number(data.processingTimeMs || 0);
             scannedDays += Number(pagination.scanned_days || 0);
 
@@ -1356,7 +1357,6 @@ async function runSearchPage(cursorTs, append) {
             recordSearchDebug(data, requestMs, performance.now() - renderStarted, searchAbortController);
             if (returnedIps.length > 0) {
                 renderedCount += returnedIps.length;
-                addedThisRun += returnedIps.length;
                 setDownloadButtonState(true);
             }
 
@@ -1385,7 +1385,9 @@ async function runSearchPage(cursorTs, append) {
             const daySummary = effectiveScannedDays >= totalDays
                 ? `${totalDays} days`
                 : `${effectiveScannedDays}/${totalDays} days`;
-            if (hasMore && renderedCount > 0) {
+            if (pagination.result_limit && pagination.shown >= pagination.result_limit) {
+                infoDiv.textContent = `Showing ${renderedCount} results in ${time}. Search limit reached.`;
+            } else if (hasMore && renderedCount > 0) {
                 infoDiv.textContent = `Showing first ${renderedCount} results in ${time} for ${daySummary} out of ${data.uid_count} scans on ${data.ip_count} hosts.`;
             } else {
                 infoDiv.textContent = `Showing ${renderedCount} results in ${time} for ${daySummary} out of ${data.uid_count} scans on ${data.ip_count} hosts.`;
@@ -1394,7 +1396,7 @@ async function runSearchPage(cursorTs, append) {
             if (!hasMore) {
                 break;
             }
-            if (nextCursor === null || nextCursor === undefined || String(nextCursor) === String(cursorBefore)) {
+            if (nextCursor === null || nextCursor === undefined || (!returnedIps.length && String(nextCursor) === String(cursorBefore))) {
                 break;
             }
 
@@ -1685,9 +1687,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 <td>SHA1 of the TLS certificate public signature</td>
             </tr>
             <tr>
-                <td class="kvrocks-empty" aria-hidden="true"></td>
-                <td class="kvrocks-empty" aria-hidden="true"></td>
-                <td class="kvrocks-empty" aria-hidden="true"></td>
+                <td><span class="search-keyword" data-search-keyword="limit" role="button" tabindex="0">limit</span></td>
+                <td></td>
+                <td>stop after this many distinct IPs</td>
                 <td><span class="search-keyword" data-search-keyword="x509_sha256" role="button" tabindex="0">x509_sha256</span></td>
                 <td></td>
                 <td>SHA256 of the TLS certificate public signature</td>

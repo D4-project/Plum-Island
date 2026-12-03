@@ -2,6 +2,7 @@
 
 from collections import Counter
 import ipaddress
+from itertools import chain, islice
 import time
 
 try:
@@ -142,6 +143,7 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
         }
         self.counts = {}
         self.cache = {}
+        self.batch_prefixes = None
         self.estimates = {}
         self.events = []
         self._read_counts()
@@ -197,6 +199,37 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
 
         return sorted(node.children, key=rank)
 
+    def _term_matches(self, node, scope):
+        """Read a single predicate using the storage semantics for its field."""
+        field, (value,) = node.fields[0]
+        base, _, modifier = field.partition(".")
+        if field == "engine":
+            result = self.indexer.get_engine_uids(value, scope)
+        elif base in {"ptr", "lastptr"}:
+            result = self.indexer.get_ptr_uids(field, value, scope)
+        elif field == "net":
+            # Reused predicates need a root-scope cache; other CIDRs can
+            # filter IP mappings inside the already narrowed candidates.
+            network_scope = self.scope if self.uses[node] > 1 else scope
+            # Preserve indexed-mask resolution and final IP checks.
+            # pylint: disable-next=protected-access
+            result = self.indexer._get_uids_for_net_value(value, network_scope)
+        elif (
+            self.batch_prefixes is not None
+            and base != "http_headval"
+            and modifier in {"", "bg", "begin"}
+        ):
+            result = self._batch_members(f"{base}:{value}", modifier)
+        elif "." not in field and field != "http_headval":
+            result = set(self.indexer.r.smembers(f"{field}:{value}"))
+        elif scope is None:
+            result = set(self.indexer.get_uids_by_criteria(node.criteria()))
+        else:
+            result = set(
+                self.indexer.get_uids_by_criteria_scoped(node.criteria(), scope)
+            )
+        return result
+
     def _leaf(self, node, scope):
         cached = node in self.cache
         if cached:
@@ -213,26 +246,7 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
                     )
                 )
         else:
-            field, (value,) = node.fields[0]
-            if field == "engine":
-                result = self.indexer.get_engine_uids(value, scope)
-            elif field.partition(".")[0] in {"ptr", "lastptr"}:
-                result = self.indexer.get_ptr_uids(field, value, scope)
-            elif field == "net":
-                # Reused predicates need a root-scope cache; other CIDRs can
-                # filter IP mappings inside the already narrowed candidates.
-                network_scope = self.scope if self.uses[node] > 1 else scope
-                # Preserve indexed-mask resolution and final IP checks.
-                # pylint: disable-next=protected-access
-                result = self.indexer._get_uids_for_net_value(value, network_scope)
-            elif "." not in field and field != "http_headval":
-                result = set(self.indexer.r.smembers(f"{field}:{value}"))
-            elif scope is None:
-                result = set(self.indexer.get_uids_by_criteria(node.criteria()))
-            else:
-                result = set(
-                    self.indexer.get_uids_by_criteria_scoped(node.criteria(), scope)
-                )
+            result = self._term_matches(node, scope)
             # Cache only repeated direct predicates, scoped to this execution's
             # root, never a narrower branch whose omissions would poison reuse.
             if self.uses[node] > 1 and _counter_key(node) is not None:
@@ -273,6 +287,52 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
             if not result:
                 break
         return set(result or [])
+
+    def _prefix_keys(self, prefix):
+        """Cache small catalogues and stream wider prefixes without retaining them."""
+        if prefix in self.batch_prefixes:
+            return self.batch_prefixes[prefix]
+        # Use the same literal-prefix escaping as an unrestricted lookup.
+        # pylint: disable-next=protected-access
+        pattern = self.indexer._escape_redis_glob(prefix) + "*"
+        keys = (
+            key
+            for key in self.indexer.r.scan_iter(match=pattern)
+            if key.startswith(prefix)
+        )
+        first = tuple(islice(keys, 129))
+        if len(first) > 128:
+            return chain(first, keys)
+        self.batch_prefixes[prefix] = first
+        return first
+
+    def _batch_members(self, key, modifier):
+        """Probe forward indexes only for the current batch, including legacy data."""
+        if not modifier and self.counts.get(key, 0) <= len(self.scope):
+            return set(self.indexer.r.smembers(key))
+        keys = iter(self._prefix_keys(key)) if modifier else iter((key,))
+        candidates = tuple(self.scope)
+        matched = set()
+        while group := list(islice(keys, 16)):
+            pipe = self.indexer.r.pipeline(transaction=False)
+            for name in group:
+                pipe.smismember(name, candidates)
+            for flags in pipe.execute():
+                matched.update(
+                    uid for uid, present in zip(candidates, flags) if present
+                )
+            if len(matched) == len(candidates):
+                break
+        return matched
+
+    def execute_batch(self, uids):
+        """Reuse the plan and small prefix catalogues across bounded UID batches."""
+        if self.batch_prefixes is None:
+            self.batch_prefixes = {}
+        self.scope = set(uids)
+        self.cache.clear()
+        self.events = []
+        return self.execute()
 
     def execute(self):
         """Return matching UIDs and opt-in anonymous plan diagnostics."""

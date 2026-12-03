@@ -1,5 +1,11 @@
 # Unreleased
 
+- Add a permission-protected Discovery `count` operation for distinct IPs and
+  matching observations. Large counts run in the background and can be polled by ID.
+
+- Add `limit:N` to stop structured searches after N distinct IP results across
+  pages. Search Scans, Discovery, reports and exports honor the same quota.
+
 - Tag VNC as `proto:vnc` and `type:remote-access` when a port banner starts
   with `RFB 0`, including Nmap and Masscan observations on any port.
 

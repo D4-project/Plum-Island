@@ -42,9 +42,7 @@ def validate_report_query(query, parser):
     The extra checks reject empty/ill-typed predicates. Boolean grammar is shared.
     """
     query = str(query or "").strip()
-    groups, status, error = parser.parse_query(
-        query, allow_since_directive=True, allow_debug_directive=True
-    )
+    groups, status, error, _limit = parser.parse_search_query(query)
     if not status:
         raise ValueError(
             f"{error}. Use field:value terms (ip:ADDRESS or net:CIDR for networks)."

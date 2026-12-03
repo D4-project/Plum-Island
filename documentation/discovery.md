@@ -39,11 +39,25 @@ dedicated Plum user's `username`, `password`, and `provider: db`. Send its
 Plum account credentials, not scanner `AGENT_KEY` credentials.
 
 Every endpoint has its own `@protect()` permission on `DiscoveryApi`:
-`can_search`, `can_token_search`, `can_show_ip`, `can_tags`, `can_headers`,
+`can_search`, `can_count`, `can_token_search`, `can_show_ip`, `can_tags`, `can_headers`,
 `can_search_help`. The bundled Read Only role includes them. Synchronize roles
 with `.venv/bin/python tools/initial_setup.py --roles-only`, which the normal
 update/deployment scripts already invoke. Custom accounts need only these read
 permissions. No database schema migration, index rebuild or scanner change.
+
+### Enable count on an existing installation
+
+1. In the production Plum-Island checkout, run `./updisland.sh`, then restart
+   the Island web process. The script pulls `main` and synchronizes the bundled
+   Read Only role. If Virion uses a custom role, grant it `can_count` on
+   `DiscoveryApi`.
+2. In the Plum-Virion checkout, run `git pull --ff-only origin main` and restart
+   the MCP client so it launches the updated stdio server. The standard installer
+   uses an editable Python install.
+3. Call `search_help` and check for the top-level `count` field. In the MCP tool
+   list, check for `count`. To verify the account's permission with a bounded
+   query, call `count` with `{"query":"port:443 AND tag:proto:tls since:1 limit:1"}`.
+   A completed response can legitimately contain zero matching IPs.
 
 Keep Virion's `config.yaml` private (mode 600) and out of Git. Its `hostname` is
 the Plum base URL; use HTTPS outside loopback development. Virion talks stdio
@@ -60,6 +74,7 @@ exception details are not returned. Failure never becomes an empty success.
 | Endpoint | Parameters | Returned evidence / continuation |
 | --- | --- | --- |
 | `search` | `query`, optional `from_ts`, `to_ts`, `limit` (default 25), or continuation `cursor` | IP-to-UID matches, matching timestamps, requested hostnames, actual time range, page metadata, `next_cursor` |
+| `count` | `query`, optional `from_ts` and `to_ts`, or only `count_id` | Distinct IP count and matching observation count, or progress for a running count |
 | `token_search` | `query`, `limit` (default 10), `offset` (default 0) | Ranked Meilisearch hits and `next_offset`; no date filter |
 | `show_ip` | `ip`, optional `hostname`, `from_ts`, `to_ts`, `limit` (default 10), `offset` | Selected group's raw documents, UID tags, timestamps, missing-document warnings, hostname choices, `next_offset` |
 | `tags` | Optional `prefix`, `limit` (default 100), `offset` | Deduplicated active-rule tags in every namespace, query terms, total, `next_offset` |
@@ -71,6 +86,9 @@ For example, a structured search JSON body is:
 ```json
 {"query": "(domain_requested:example.org OR port:443) AND tag:lang:php", "limit": 25}
 ```
+
+Use `{"query":"port:443 limit:25","limit":10}` for at most 25 distinct IPs
+across pages of up to 10 IPs. The final page has a null continuation.
 
 For the next window send `{"cursor": "<returned next_cursor>"}` and optionally
 `limit`. Do not resend query/dates: the signed cursor fixes those parameters and
@@ -91,6 +109,23 @@ seconds and are normalized by the existing controller code, including whole-day
 boundaries and the last-three-calendar-month default. This is the existing UI
 discovery scope, not the full interval-overlap export scope. See [search
 internals](sysinternal/search_engine.md#full-search-versus-paged-search).
+
+For a total above the search cursor budget, POST `{"query":"port:443 AND tag:proto:tls"}`
+to `count`. It matches observations in the inclusive `last_seen` window and
+counts each IP once, including across jobs or dates. The response includes the
+resolved dates. A completed result has `status: "done"`, `count` (IPs) and
+`matched_observations` (UIDs with IPs). A query with `limit:N` stops once N IPs
+match, sets `limit_reached` and returns null for the observation count.
+
+On `status: "running"`, wait `retry_after_seconds` and POST only the returned
+`count_id` to the same endpoint. Only the requesting account can read it.
+One count runs per web process. Kvrocks batches use the active search generation;
+ingestion can update observations during a count. Only the distinct IP set
+and the current batch are held in memory. Kvrocks keeps the small job status
+across web workers: interrupted jobs expire after five minutes without a heartbeat,
+completed results after one hour. Work has a 30-minute deadline. A busy worker
+returns 503. A failed calculation returns 500 and requires a new count.
+An expired or inaccessible ID returns 410.
 
 Token search forwards free text directly to Meilisearch; it is not a structured
 filter or general substring search. Ranking, matching and maximum accessible
@@ -128,7 +163,7 @@ Neither endpoint nor MCP adapter executes supplied text or performs active
 scanning, DNS resolution, WHOIS, or PDNS enrichment. Historical observations
 are not proof of current exposure.
 
-For permission errors, check the six role grants and synchronize roles. A missing
+For permission errors, check the Discovery role grants and synchronize roles. A missing
 endpoint/version error requires updating Plum-Island before using Virion. For
 503, check backend availability and concurrent calls. For 410, restart search.
 For 413, reduce page size or narrow dates/criteria. Virion renews authentication

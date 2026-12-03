@@ -91,8 +91,9 @@ class SearchKeywordAutocompleteTest(unittest.TestCase):
             args, data = self.view.render_template.call_args
             self.assertEqual(args, ("search_kvrocks.html",))
             self.assertEqual(
-                data["search_keywords"], self.view._search_suggestion_keywords()
+                data["search_keywords"], self.view._search_suggestion_keywords(result_limits=True)
             )
+            self.assertIn("limit", data["search_keywords"])
             self.assertEqual(data["tag_catalogue_error"], failure is not None)
             self.assertEqual(data["total_scan_count"], 5)
 

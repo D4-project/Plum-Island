@@ -368,6 +368,8 @@ The authoritative contract is [discovery.md](documentation/discovery.md).
   method-level FAB permissions and JWT user binding.
 - `search` reuses `execute_search_page`; signed cursors bind query, dates and
   seen IPs to the principal. Empty windows may continue.
+- `count` uses the structured planner with bounded last-seen batches. Return
+  totals or an owner-scoped polling ID. Keep full search rows out of this path.
 - `show_ip` shares `IPDetailView.observation_scope` with the web view. Preserve
   IP-only/hostname groups, observation history and Kvrocks UID tag provenance.
 - Catalogues describe active SQL rule tags and configured collected headers,
@@ -570,6 +572,7 @@ The README-level search contract currently includes:
 - explicit `OR` between query groups
 - one level of parentheses, sibling groups allowed; AND binds before OR
 - shared compiler in `utils/search_query.py`, used by search, reports and tag rules
+- `limit:N` is a structured search result directive handled in `utils/search_limit.py`. Count distinct IPs across pages. Keep tag-rule matching independent of search result limits.
 - read-only `utils/search_plan.py` uses per-value SCARD hints, not new stored counters;
   preserve flat IP/net unions, header fallback semantics and debug command parity
 

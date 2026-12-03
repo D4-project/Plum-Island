@@ -4,6 +4,7 @@ from functools import wraps
 import ipaddress
 import json
 import logging
+import re
 import shlex
 import threading
 
@@ -14,6 +15,7 @@ from itsdangerous import BadData, URLSafeTimedSerializer
 from . import app, db
 from .models import CollectedHeaders
 from .utils.kvrocks import KVrocksIndexer
+from .utils.discovery_count import read_count, start_count
 from .utils.index_activity import prioritized_search
 from .utils.index_generations import (
     lease_reader_generation,
@@ -156,7 +158,7 @@ class DiscoveryApi(BaseApi):
                 raise DiscoveryError("Cursor belongs to another user", 403)
         else:
             query = text(data, "query")
-            _, valid, error = KVSearchView().parse_query(query, True, True)
+            _, valid, error, _limit = KVSearchView().parse_search_query(query)
             if not valid:
                 raise DiscoveryError(error or "Invalid query")
             state = {
@@ -210,6 +212,41 @@ class DiscoveryApi(BaseApi):
         )
         result["query"] = state["query"]
         return result
+
+    @expose("/count", methods=["POST"])
+    @protect()
+    @read_operation
+    def count(self):
+        """Count distinct IPs matching structured search or poll the caller's count."""
+        data = payload({"query", "from_ts", "to_ts", "count_id"})
+        owner = g.user.id
+        if "count_id" in data:
+            count_id = text(data, "count_id", maximum=32)
+            if set(data) != {"count_id"} or not re.fullmatch("[0-9a-f]{32}", count_id):
+                raise DiscoveryError("Pass only a valid count_id when polling")
+            indexer = KVrocksIndexer(
+                app.config["KVROCKS_HOST"], app.config["KVROCKS_PORT"]
+            )
+            state = read_count(indexer.raw, owner, count_id)
+            if state is None:
+                raise DiscoveryError(
+                    "Count expired or unavailable; restart the count", 410
+                )
+        else:
+            query = text(data, "query")
+            criteria, valid, error, limit = KVSearchView().parse_search_query(query)
+            if not valid:
+                raise DiscoveryError(error or "Invalid query")
+            state = start_count(app.config, owner, criteria, window(data, query), limit)
+            if state is None:
+                raise DiscoveryError("Count busy; retry later", 503)
+        if state["status"] == "failed":
+            raise DiscoveryError(
+                "Count failed; start a new count or narrow the date range", 500
+            )
+        if state["status"] == "running":
+            state["retry_after_seconds"] = 5
+        return state
 
     @expose("/token_search", methods=["POST"])
     @protect()
@@ -369,7 +406,8 @@ class DiscoveryApi(BaseApi):
     def search_help(self):
         """Expose the deployed parser vocabulary rather than a copied MCP grammar."""
         return {
-            "keywords": KVSearchView.search_keywords() + ["http_headval", "since"],
+            "keywords": KVSearchView.search_keywords()
+            + ["http_headval", "since", "limit"],
             "operators": ["AND", "OR", "NOT"],
             "implicit_operator": "AND",
             "parentheses": "One level; sibling groups allowed; nesting and NOT(group) unsupported",
@@ -385,12 +423,20 @@ class DiscoveryApi(BaseApi):
             "examples": [
                 "(domain_requested:example.org OR net:192.0.2.0/24) AND tag:lang:php",
                 "http_server.lk:nginx AND NOT tag:vendor:example",
+                'banner.bg:"RFB 0" limit:25',
             ],
             "dates": (
                 "UTC epoch seconds from_ts/to_ts or since:N days; "
                 "controller defaults to last three calendar months"
             ),
-            "pagination": "search may return an empty window with next_cursor; continue until next_cursor is null",
+            "pagination": (
+                "The request limit sets page size. Query keyword limit:N stops after N distinct IPs "
+                "across pages. Continue until next_cursor is null, including after an empty window."
+            ),
+            "count": (
+                "Count distinct IPs matching a structured query across the date window. "
+                "Poll running counts with count_id."
+            ),
             "limits": {
                 "page_max": 100,
                 "catalogue_page_max": 500,

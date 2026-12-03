@@ -395,6 +395,15 @@ implements an idealized Boolean algebra or reorder criteria casually.
 
 ## Full search versus paged search
 
+Discovery `count` uses the same inclusive `last_seen` dates and structured
+predicates as paged Search. `app/utils/discovery_count.py` walks the timestamp
+index in batches of 2,048 UIDs. It uses `CandidatePlanner.execute_batch` to match
+each batch, resolves matching UIDs to IPs, and keeps one set of distinct IPs
+across the entire window. It returns scalar counts. Requested hostname enrichment,
+per-IP history and Meilisearch document reads are outside this path. When an
+explicit `limit:N` is reached, the worker stops and leaves
+`matched_observations` null. [Count API and polling](../discovery.md)
+
 `execute_search` obtains matching UIDs and intersects them with interval overlap:
 
 ```text

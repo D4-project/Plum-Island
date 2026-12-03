@@ -34,6 +34,12 @@ The project is designed for repeated monitoring rather than one-shot scans: targ
 
 ## Search options
 
+Discovery and Plum-Virion offer `count` for the total distinct IPs matching a
+structured query, including results beyond the search cursor's 10,000-IP budget.
+
+In Search Scans, `limit:N` stops after N distinct IPs across all pages.
+For example, `banner.bg:"RFB 0" limit:25` shows up to 25 matching IPs.
+
 The search index supports fields such as:
 
 - `ip`, `net`, `port`

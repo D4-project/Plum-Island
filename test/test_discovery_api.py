@@ -45,14 +45,14 @@ class DiscoveryApiTest(unittest.TestCase):
 
     def test_all_routes_require_auth_and_permission(self):
         """No adapter grants access merely because the MCP client is connected."""
-        for name in ("search", "token_search", "show_ip", "tags", "headers"):
+        for name in ("search", "count", "token_search", "show_ip", "tags", "headers"):
             self.assertIn(self.post(name, {}).status_code, (401, 403))
         self.assertIn(
             self.client.get("/api/v1/discovery/search_help").status_code, (401, 403)
         )
         self.authorize(False)
         with patch.object(api, "KVrocksIndexer") as backend:
-            for name in ("search", "token_search", "show_ip", "tags", "headers"):
+            for name in ("search", "count", "token_search", "show_ip", "tags", "headers"):
                 self.assertEqual(self.post(name, {}).status_code, 403)
             self.assertEqual(
                 self.client.get("/api/v1/discovery/search_help").status_code, 403
@@ -159,12 +159,57 @@ class DiscoveryApiTest(unittest.TestCase):
                 {"query": "invalid:value"},
                 {"query": "port:80", "limit": True},
                 {"query": "port:80", "limit": 101},
+                {"query": "port:80 limit:0"},
+                {"query": "port:80 limit:4 limit:1"},
                 {"query": "port:80", "from_ts": 300, "to_ts": 100},
                 {"query": "port:80", "from_ts": "yesterday"},
                 {"query": "port:80", "typo": 1},
             ):
                 self.assertEqual(self.post("search", data).status_code, 400, data)
             execute.assert_not_called()
+
+    def test_count_contract_and_validation(self):
+        """Bind polling to the user and distinguish a failure from a zero result."""
+        self.authorize()
+        count_id = "a" * 32
+        with patch.object(api, "start_count") as start, patch.object(
+            api, "read_count"
+        ) as read:
+            for data in (
+                {},
+                {"query": "bad:field"},
+                {"query": "port:443", "limit": 1},
+                {"count_id": "bad"},
+                {"count_id": count_id, "query": "port:22"},
+                {"query": "port:443", "from_ts": 200, "to_ts": 100},
+            ):
+                self.assertEqual(self.post("count", data).status_code, 400, data)
+            start.assert_not_called()
+            read.assert_not_called()
+            start.return_value = {"status": "running", "count_id": count_id}
+            response = self.post("count", {"query": "port:443 since:7"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["result"]["count_id"], count_id)
+            self.assertGreater(response.json["result"]["retry_after_seconds"], 0)
+            self.assertEqual(start.call_args.args[1], self.owner.id)
+            self.assertLess(
+                start.call_args.args[3]["from_ts"], start.call_args.args[3]["to_ts"]
+            )
+            read.return_value = {"status": "done", "count": 0}
+            self.assertEqual(
+                self.post("count", {"count_id": count_id}).json["result"]["count"], 0
+            )
+            self.assertEqual(read.call_args.args[1:], (self.owner.id, count_id))
+            read.return_value = None
+            self.assertEqual(
+                self.post("count", {"count_id": count_id}).status_code, 410
+            )
+            read.return_value = {"status": "failed"}
+            self.assertEqual(
+                self.post("count", {"count_id": count_id}).status_code, 500
+            )
+            start.return_value = None
+            self.assertEqual(self.post("count", {"query": "port:443"}).status_code, 503)
 
     def test_token_search_uses_meili_without_structured_rewriting(self):
         """No date/substring promise for free text and preserve upstream ranking."""
@@ -269,7 +314,7 @@ class DiscoveryApiTest(unittest.TestCase):
         help_result = self.client.get("/api/v1/discovery/search_help").json["result"]
         self.assertEqual(
             set(help_result["keywords"]),
-            set(KVSearchView.search_keywords()) | {"since", "http_headval"},
+            set(KVSearchView.search_keywords()) | {"since", "http_headval", "limit"},
         )
 
     def test_budgets_fail_explicitly_and_backend_errors_are_redacted(self):
