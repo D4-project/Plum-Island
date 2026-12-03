@@ -25,7 +25,17 @@ def _seed_keys(node):
         return ()
     seeds = [_seed_keys(child) for child in node.children]
     if node.kind == "all":
-        return min((keys for keys in seeds if keys), key=len, default=())
+        best = min((keys for keys in seeds if keys), key=len, default=())
+        if best and all(key.startswith("port:") for key in best):
+            # A common port can cover millions of observations. Probe exact
+            # requested names first when they bound every matching branch.
+            names = (
+                keys
+                for keys in seeds
+                if keys and all(key.startswith("fqdn_requested:") for key in keys)
+            )
+            best = min(names, key=len, default=best)
+        return best
     if all(seeds):
         return tuple(dict.fromkeys(key for keys in seeds for key in keys))
     return ()

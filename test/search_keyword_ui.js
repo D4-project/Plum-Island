@@ -236,12 +236,14 @@ async function checkAutocomplete() {
     assert.equal(input.value, 'port:');
     assert.equal(input.selectionStart, 5);
     assert.equal(menu.style.display, 'none');
-    input.dataset.queryAutocompleteDisallowed = 'port';
-    for (const prefix of ['po', 'port', 'port.']) {
+    input.dataset.queryAutocompleteExactOnly = 'port';
+    for (const prefix of ['po', 'port']) {
         query(prefix);
-        assert.equal(menu.style.display, 'none');
+        assert.deepEqual(labels(), ['port:']);
     }
-    delete input.dataset.queryAutocompleteDisallowed;
+    query('port.');
+    assert.equal(menu.style.display, 'none');
+    delete input.dataset.queryAutocompleteExactOnly;
 
     query('port:443 AND (po OR tag:proto:ssh)', 16);
     assert.deepEqual(labels(), ['port:']);

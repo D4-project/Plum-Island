@@ -290,6 +290,11 @@ In Scan Profiles, enter `nodata since:90` in **Search query (draft)** to use all
 matching open TCP ports on configured targets. Use `nodata:30 since:90` to
 select one port number.
 
+To restrict a filtered scan to TCP port 443 on either of two configured names,
+use `(fqdn_requested:a.example OR fqdn_requested:b.example) AND port:443`.
+The profile editor and API also accept `port 443`. A target qualifies when a
+matching observation records that TCP port as open inside the profile's time window.
+
 ### Field reference
 
 | Field | Modifiers | Description |

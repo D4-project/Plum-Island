@@ -9,7 +9,7 @@
     const oldId = query.id;
     query.id = "query";
     query.dataset.queryAutocomplete = "true";
-    query.dataset.queryAutocompleteDisallowed = "port";
+    query.dataset.queryAutocompleteExactOnly = "port";
     const label = form.querySelector(`label[for="${oldId}"]`);
     if (label) label.htmlFor = "query";
     const wrapper = document.createElement("div");

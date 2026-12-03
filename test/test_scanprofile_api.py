@@ -121,13 +121,25 @@ class ProfileRestTest(ProfileApiFixture):
             probe.reset_mock(side_effect=True)
             for query in (
                 "tag:vendor:nginx since:91",
-                "tag:vendor:nginx AND NOT port:443",
+                "tag:vendor:nginx AND port:65536",
             ):
                 response = self.client.put(
                     path, headers=self.admin, json={"search_query": query}
                 )
                 self.assertEqual(response.status_code, 400)
             probe.assert_not_called()
+
+            for term in ("port 443", "port:443", "NOT port:22"):
+                with self.subTest(term=term):
+                    query = f"(fqdn_requested:a.example OR fqdn_requested:b.example) AND {term}"
+                    response = self.client.put(
+                        path, headers=self.admin, json={"search_query": query}
+                    )
+                    self.assertEqual(response.status_code, 200, response.json)
+                    self.assertIn(
+                        term.replace("port ", "port:"),
+                        response.json["result"]["search_query"],
+                    )
 
     def test_search_draft_can_be_saved_without_manual_ports(self):
         """Filtered source derives ports later, while target profiles need ports."""

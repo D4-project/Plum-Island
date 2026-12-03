@@ -285,15 +285,15 @@ const SEARCH_KEYWORDS = new Set(JSON.parse(
 
 function buildSearchFieldSuggestions(prefix) {
     const input = getQueryInput();
-    const excluded = new Set((input?.dataset.queryAutocompleteDisallowed || '').split(',').filter(Boolean));
+    const exactOnly = new Set((input?.dataset.queryAutocompleteExactOnly || '').split(',').filter(Boolean));
     const suggestions = [...SEARCH_KEYWORDS]
-        .filter(keyword => keyword.startsWith(prefix) && !excluded.has(keyword))
+        .filter(keyword => keyword.startsWith(prefix))
         .map(keyword => {
             const value = keyword === 'nodata' ? keyword : `${keyword}:`;
             return {value, label: value, kind: 'keyword'};
         });
     const [field, modifier] = prefix.split('.');
-    if (!SEARCH_KEYWORDS.has(field) || excluded.has(field) || ['tag', 'engine', 'nodata', 'since', 'http_headval'].includes(field)) {
+    if (!SEARCH_KEYWORDS.has(field) || exactOnly.has(field) || ['tag', 'engine', 'nodata', 'since', 'http_headval'].includes(field)) {
         return suggestions;
     }
     const modifiers = modifier === undefined

@@ -496,6 +496,12 @@ class FilteredScanPreparationTest(unittest.TestCase):
         for query, expected in (
             (requested, {22, 443}),
             (f"{requested} AND banner.lk:hello", {443}),
+            (
+                "(fqdn_requested:other.example OR fqdn_requested:www.trollprod.org) AND port:443",
+                {443},
+            ),
+            (f"{requested} AND port:80", set()),
+            (f"{requested} AND NOT port:443", {22}),
         ):
             with self.subTest(query=query):
                 # pylint: disable-next=protected-access
@@ -503,6 +509,14 @@ class FilteredScanPreparationTest(unittest.TestCase):
                     document, validate_search_query(query), [], self.app.config
                 )
                 self.assertEqual(ports, expected)
+
+    def test_profile_port_shorthand_preserves_quoted_filter_values(self):
+        """Only an unquoted port operand is normalized before the shared parser."""
+        query = 'banner.lk:"forward port 443" AND port 8443'
+        self.assertEqual(
+            views.validate_profile_search_query(query, require_candidate=False),
+            'banner.lk:"forward port 443" AND port:8443',
+        )
 
     def test_kvrocks_candidate_merge_is_idempotent(self):
         """Replaying one search page does not duplicate its target or ports."""

@@ -59,6 +59,19 @@ class SearchExistenceTest(unittest.TestCase):
             ["first", "second"],
         )
 
+    def test_port_restriction_probes_only_the_requested_name_sets(self):
+        """A common port must not dominate validation for two exact names."""
+        self.client.sscan.return_value = (0, [])
+        self.assertFalse(
+            self.probe(
+                "(fqdn_requested:a.example OR fqdn_requested:b.example) AND port:443"
+            )
+        )
+        self.assertEqual(
+            [call.args[0] for call in self.client.sscan.call_args_list],
+            ["fqdn_requested:a.example", "fqdn_requested:b.example"],
+        )
+
     def test_modifier_only_search_uses_small_timestamp_pages(self):
         """Missing or stale records cannot satisfy a partial header predicate."""
         self.client.zrangebyscore.side_effect = [[("missing", 10), ("present", 20)], []]

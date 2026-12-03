@@ -102,7 +102,6 @@ from .utils.search_debug import profile_search_page
 from .utils.search_limit import LimitedIPSearch, split_result_limit
 from .utils.search_query import (
     compile_query,
-    iter_criteria,
     parse_nse_body_term,
     tokenize_query,
 )
@@ -5061,6 +5060,19 @@ class SearchFilterUnavailable(RuntimeError):
     """Search verification could not complete."""
 
 
+def _normalize_profile_port(query):
+    """Translate a standalone 'port 443' to the stored field:value syntax."""
+    parts = []
+    changed = False
+    for token in tokenize_query(query):
+        if parts and parts[-1].lower() == "port" and re.fullmatch(r"[0-9]+", token.raw):
+            parts[-1] = f"port:{int(token.raw)}"
+            changed = True
+        else:
+            parts.append(token.raw)
+    return " ".join(parts) if changed else query
+
+
 @pinned_read
 def validate_profile_search_query(query, require_candidate=True, *, preview=False):
     """Validate a historical search draft and require at least one observation."""
@@ -5074,16 +5086,10 @@ def validate_profile_search_query(query, require_candidate=True, *, preview=Fals
     if len(query) > 2048:
         raise ValueError("Search query must be at most 2048 characters.")
     search = KVSearchView()
-    query = validate_report_query(query, search)
+    query = validate_report_query(_normalize_profile_port(query), search)
     criteria, valid, error = search.parse_query(query, allow_since_directive=True)
     if not valid:
         raise ValueError(error)
-    if any(
-        field.lstrip("!").partition(".")[0] == "port"
-        for group in iter_criteria(criteria)
-        for field in group
-    ):
-        raise ValueError("port: is unavailable in this search filter.")
     # pylint: disable=protected-access
     days, _, _ = search._extract_since_days(query)
     if days is not None and days > 90:

@@ -271,7 +271,9 @@ def indexed_port_matches(plan, predicates, summary, direct_fields):
         field, values = plan.fields[0]
         base, _, modifier = field.partition(".")
         matched = predicates[plan]
-        if base == "tag":
+        if field == "port":
+            matched = matched and str(summary["open_tcp_port"]) in values
+        elif base == "tag":
             matched = matched and _tag_term_matches(
                 summary.get("tags", []), field, values
             )

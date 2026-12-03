@@ -201,3 +201,49 @@ class ScanPortEvidenceTest(unittest.TestCase):
             )
         self.assertEqual(result, [(7, "ip", "8.8.8.8", {80})])
         meili.get_document.assert_not_called()
+
+    def test_requested_names_and_port_check_the_open_tcp_summary(self):
+        """Only matching configured names with confirmed TCP/443 reach the result."""
+        names = ("a.example", "b.example")
+        query = "(fqdn_requested:a.example OR fqdn_requested:b.example) AND port:443"
+        criteria, valid, error = KVSearchView().parse_query(query)
+        self.assertTrue(valid, error)
+        plan = build_plan(criteria, scoped_membership=True, factor=False)
+        indexer = make_indexer()
+        observations = []
+        for uid, name, open_port in (
+            ("a", names[0], 443),
+            ("b", names[1], 443),
+            ("other", names[1], 22),
+            ("closed-or-udp", names[0], None),
+            ("unconfigured", "other.example", 443),
+        ):
+            indexer.r.sets[f"fqdn_requesteds:{uid}"] = {name}
+            indexer.r.strings[f"scan_port:{uid}"] = json.dumps(
+                {"open_tcp_port": open_port}
+            )
+            flags = {
+                term: term.fields[0][0] == "port" or term.fields[0][1] == (name,)
+                for term in plan_terms(plan)
+            }
+            observations.append((uid, ipaddress.ip_address("192.0.2.1"), flags))
+        meili = Mock()
+        with patch(
+            "app.utils.filtered_scans.observation_batches",
+            return_value=[(plan, observations)],
+        ):
+            self.assertEqual(
+                list(
+                    filtered_candidates(
+                        indexer,
+                        meili,
+                        criteria,
+                        10,
+                        20,
+                        {},
+                        selection=({names[0]: 1, names[1]: 2}, [], []),
+                    )
+                ),
+                [(1, "fqdn", names[0], {443}), (2, "fqdn", names[1], {443})],
+            )
+        meili.get_document.assert_not_called()
