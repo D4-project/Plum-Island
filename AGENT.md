@@ -368,6 +368,10 @@ The authoritative contract is [discovery.md](documentation/discovery.md).
   method-level FAB permissions and JWT user binding.
 - `search` reuses `execute_search_page`; signed cursors bind query, dates and
   seen IPs to the principal. Empty windows may continue.
+- `search` also accepts opt-in asynchronous page jobs under `can_search`. Keep
+  search and count polling and `search_help` independent of compute slots. Update
+  the [search caller inventory](documentation/sysinternal/search_engine.md#where-structured-search-runs)
+  when a caller changes its search or pagination contract.
 - `count` uses the structured planner with bounded last-seen batches. Return
   totals or an owner-scoped polling ID. Keep full search rows out of this path.
 - `show_ip` shares `IPDetailView.observation_scope` with the web view. Preserve

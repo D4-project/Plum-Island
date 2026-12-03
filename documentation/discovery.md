@@ -73,7 +73,7 @@ exception details are not returned. Failure never becomes an empty success.
 
 | Endpoint | Parameters | Returned evidence / continuation |
 | --- | --- | --- |
-| `search` | `query`, optional `from_ts`, `to_ts`, `limit` (default 25), or continuation `cursor` | IP-to-UID matches, matching timestamps, requested hostnames, actual time range, page metadata, `next_cursor` |
+| `search` | `query` with optional dates and page `limit` (default 25), or a signed `cursor`. Add `"async":true` for background execution. Poll with only `search_id`. | A synchronous page, a job status, or a completed job containing the same page |
 | `count` | `query`, optional `from_ts` and `to_ts`, or only `count_id` | Distinct IP count and matching observation count, or progress for a running count |
 | `token_search` | `query`, `limit` (default 10), `offset` (default 0) | Ranked Meilisearch hits and `next_offset`; no date filter |
 | `show_ip` | `ip`, optional `hostname`, `from_ts`, `to_ts`, `limit` (default 10), `offset` | Selected group's raw documents, UID tags, timestamps, missing-document warnings, hostname choices, `next_offset` |
@@ -97,6 +97,66 @@ the creating user. Tokens expire after one hour; invalid/expired cursors return
 state, not encrypted state; treat them as private and do not log/share them.
 They work across workers sharing the same application secret. They may be
 replayed for retries; backend indexing changes can still change observations.
+
+## Asynchronous structured search
+
+Clients can discover support through `GET /api/v1/discovery/search_help` and
+its `async_search` field. Submission and polling both use `can_search` and
+`POST /api/v1/discovery/search`. Omitting `async` keeps the synchronous contract.
+
+1. Submit one page. The JSON `limit` sets page size. The query’s `limit:15`
+   caps distinct IPs across pages. Island resolves dates at submission.
+
+   ```json
+   {"async":true,"query":"port:443 AND tag:proto:tls AND fqdn_requested.lk:. since:1 limit:15","limit":15}
+   ```
+
+2. HTTP 200 returns an immediate acknowledgement inside the usual
+   `{"api_version":1,"result":...}` envelope. Keep its `search_id`.
+   While `status` is `queued` or `running`, wait `retry_after_seconds`
+   before polling. A poll reads the latest saved state from Kvrocks.
+
+   ```json
+   {"search_id":"<32 lowercase hexadecimal characters>"}
+   ```
+
+   `index_batches_started` tracks Kvrocks read pipelines and physical key-scan
+   batches. It updates at most once every five seconds during execution. Work
+   per batch varies. `deadline_at` is a UTC Unix timestamp.
+
+3. When `status` is `done`, read `result.page`. It contains the same results,
+   hostnames, timestamps, pagination and signed `next_cursor` as synchronous
+   search. Repeated polls return the saved page. An empty page can still
+   have a continuation. To compute the next page, send the following body
+   and poll the new ID. Stop when `page.next_cursor` is null.
+
+   ```json
+   {"async":true,"cursor":"<page.next_cursor>","limit":15}
+   ```
+
+Each web process admits five unfinished page jobs, runs at most one at a time,
+and shares the two Discovery compute slots with synchronous calls. Search
+submissions, search/count polls and `search_help` bypass those slots. The
+worker checks its 30-minute deadline, including queue time, between index
+batches and before returning the page. A backend call already in flight
+can run until its socket timeout. Completed or failed pages expire in Kvrocks
+after one hour. Any web process can serve the owner’s poll. An interrupted
+web process leaves its unfinished job to expire at its original deadline.
+
+| HTTP | Status or code | Client action |
+| --- | --- | --- |
+| 200 | `queued`, `running` | Poll the same ID after the indicated delay |
+| 200 | `done` | Read `page` |
+| 200 | `failed` | Terminal. Inspect `result.code` and `message`. `result_too_large` requires a smaller page or narrower query |
+| 410 | `status: expired`, `search_expired` or `deadline_exceeded` | Submit a new search if needed. Unknown and other owners’ IDs give the same response |
+| 429 | `queue_full` | Admission failed. Retry submission after `Retry-After` |
+| 503 | `discovery_busy` | Both synchronous compute slots or the count worker are busy. Retry after `Retry-After` |
+| 503 | `backend_unavailable` | A backend operation failed. For a poll, retain the ID and retry |
+
+HTTP error codes are in the top-level `code` field. A failed background job
+carries its code inside `result`. The client can distinguish saturation from
+a storage failure even when both use HTTP 503. Repeating submission creates
+a new job. Polling an accepted ID never creates work.
 
 ## Search and observation semantics
 
@@ -152,8 +212,9 @@ per catalogue page; offsets up to 10,000 for IP/token pages and 1,000,000 for
 catalogues; at most 10,000 distinct seen IPs in a search continuation. JSON
 requests are bounded to 256 KiB and API responses to 2 MiB. Budget errors return
 413 and require narrower queries or smaller pages; data is not silently clipped.
-Two Discovery operations can execute concurrently per web process; excess
-work returns 503. These are conservative starting budgets, not a production
+Two synchronous compute operations can execute concurrently per web process.
+Excess work returns 503 with code `discovery_busy`. Background search uses the
+same compute budget. Its admission and polling limits are described above. These are conservative starting budgets, not a production
 performance guarantee. Existing engine candidate reads can exceed page size.
 Virion independently limits each tool result to 256 KiB and each call to 60s;
 client cancellation does not guarantee cancellation of controller/backend work.
@@ -165,7 +226,7 @@ are not proof of current exposure.
 
 For permission errors, check the Discovery role grants and synchronize roles. A missing
 endpoint/version error requires updating Plum-Island before using Virion. For
-503, check backend availability and concurrent calls. For 410, restart search.
+503, inspect `code` to distinguish capacity from backend availability. For 410, restart search.
 For 413, reduce page size or narrow dates/criteria. Virion renews authentication
 once after 401; it does not retry forbidden requests or follow redirects.
 

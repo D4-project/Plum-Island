@@ -1,6 +1,7 @@
 """Read-only, FAB-protected JSON interface for Plum-Virion and API clients."""
 
-from functools import wraps
+from contextlib import contextmanager, nullcontext
+from functools import partial, wraps
 import ipaddress
 import json
 import logging
@@ -16,6 +17,8 @@ from . import app, db
 from .models import CollectedHeaders
 from .utils.kvrocks import KVrocksIndexer
 from .utils.discovery_count import read_count, start_count
+from .utils import discovery_search
+from .utils.discovery_search import DiscoveryError
 from .utils.index_activity import prioritized_search
 from .utils.index_generations import (
     lease_reader_generation,
@@ -33,40 +36,55 @@ CURSOR_TTL = 3600
 logger = logging.getLogger(__name__)
 
 
-class DiscoveryError(Exception):
-    """Safe, caller-facing errors with an explicit HTTP status."""
+@contextmanager
+def compute_slot():
+    """Limit costly synchronous reads independently of control requests."""
+    if not SLOTS.acquire(blocking=False):
+        raise DiscoveryError("Discovery busy; retry later", 503, "discovery_busy")
+    try:
+        yield
+    finally:
+        SLOTS.release()
 
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status = status
 
-
-def read_operation(function):
-    """Bound concurrent reads and output; never expose backend exception details."""
+def read_operation(function=None, *, compute=True):
+    """Authenticate, bound responses and distinguish capacity from backend errors."""
+    if function is None:
+        return partial(read_operation, compute=compute)
 
     @wraps(function)
     def wrapped(self, *args, **kwargs):
         if getattr(getattr(g, "user", None), "id", None) is None:
             return jsonify(message="Authentication required"), 401
-        # Nonblocking acquisition returns 503 instead of queuing web workers.
-        if not SLOTS.acquire(blocking=False):  # pylint: disable=consider-using-with
-            return jsonify(message="Discovery busy; retry later"), 503
         try:
-            result = function(self, *args, **kwargs)
-            response = jsonify(api_version=1, result=result)
-            if len(response.get_data()) > MAX_RESPONSE_BYTES:
-                raise DiscoveryError(
-                    "Response too large; reduce limit or narrow the search", 413
-                )
-            response.headers["Cache-Control"] = "no-store"
-            return response
+            with compute_slot() if compute else nullcontext():
+                result = function(self, *args, **kwargs)
+                response = jsonify(api_version=1, result=result)
+                if len(response.get_data()) > MAX_RESPONSE_BYTES:
+                    raise DiscoveryError(
+                        "Response too large; reduce limit or narrow the search", 413
+                    )
+                response.headers["Cache-Control"] = "no-store"
+                return response
         except DiscoveryError as error:
-            return jsonify(message=str(error)), error.status
+            body = {"message": str(error)}
+            if error.code:
+                body["code"] = error.code
+            if error.code in {"search_expired", "deadline_exceeded"}:
+                body["status"] = "expired"
+            response = jsonify(body)
+            response.headers["Cache-Control"] = "no-store"
+            if error.code in {"discovery_busy", "queue_full"}:
+                response.headers["Retry-After"] = str(discovery_search.RETRY_SECONDS)
+            return response, error.status
         except Exception as error:  # pylint: disable=broad-exception-caught
             logger.error("Discovery operation failed (%s)", type(error).__name__)
-            return jsonify(message="Discovery backend unavailable"), 503
-        finally:
-            SLOTS.release()
+            return (
+                jsonify(
+                    message="Discovery backend unavailable", code="backend_unavailable"
+                ),
+                503,
+            )
 
     return wrapped
 
@@ -136,12 +154,52 @@ class DiscoveryApi(BaseApi):
 
     @expose("/search", methods=["POST"])
     @protect()
-    @read_operation
+    @read_operation(compute=False)
     def search(self):
-        """Return one adaptive last-seen window with an owner-bound continuation."""
-        data = payload({"query", "from_ts", "to_ts", "limit", "cursor"})
-        limit = integer(data, "limit", 25, 1, 100)
+        """Read a page synchronously, submit a page, or poll an existing page."""
+        data = payload(
+            {"query", "from_ts", "to_ts", "limit", "cursor", "async", "search_id"}
+        )
         owner = g.user.id
+        if "search_id" in data:
+            search_id = text(data, "search_id", maximum=32)
+            if set(data) != {"search_id"} or not re.fullmatch(
+                "[0-9a-f]{32}", search_id
+            ):
+                raise DiscoveryError("Pass only a valid search_id when polling")
+            job = discovery_search.poll(app.config, owner, search_id)
+            if job is None:
+                raise DiscoveryError(
+                    "Search expired or unavailable", 410, "search_expired"
+                )
+            if job["status"] == "expired":
+                raise DiscoveryError(
+                    "Search deadline exceeded", 410, "deadline_exceeded"
+                )
+            return job
+        asynchronous = data.pop("async", False)
+        if not isinstance(asynchronous, bool):
+            raise DiscoveryError("async must be a boolean")
+        limit = integer(data, "limit", 25, 1, 100)
+        state = self._search_state(data, owner)
+        if asynchronous:
+            job = discovery_search.submit(
+                app,
+                state,
+                SLOTS,
+                partial(self._search_page, state, limit),
+                max_bytes=MAX_RESPONSE_BYTES,
+            )
+            if job is None:
+                raise DiscoveryError(
+                    "Search queue full; retry later", 429, "queue_full"
+                )
+            return job
+        with compute_slot():
+            return self._search_page(state, limit)
+
+    def _search_state(self, data, owner):
+        """Validate the request and freeze dates and cursor identity at submission."""
         token = text(data, "cursor", maximum=MAX_REQUEST_BYTES)
         if token:
             if set(data) - {"cursor", "limit"}:
@@ -169,7 +227,23 @@ class DiscoveryApi(BaseApi):
                 "cursor_ts": None,
                 "window_days": 1,
             }
+        return state
+
+    def _search_page(self, state, limit, checkpoint=None):
+        """Execute the same page and sign the same continuation for both modes."""
         restore_reader_generation(app.config, state.get("generation"))
+        if checkpoint is not None:
+            indexer = KVrocksIndexer(
+                app.config["KVROCKS_HOST"], app.config["KVROCKS_PORT"]
+            )
+            reader = indexer.r
+            reader.raw = discovery_search.SearchBackend(reader.raw, checkpoint)
+            reader.chain()
+            state["generation_lease"] = lease_reader_generation(
+                app.config,
+                max(CURSOR_TTL, discovery_search.DEADLINE_SECONDS + 30),
+                state.get("generation_lease"),
+            )
         result = KVSearchView().execute_search_page(
             state["query"],
             state["from_ts"],
@@ -215,7 +289,7 @@ class DiscoveryApi(BaseApi):
 
     @expose("/count", methods=["POST"])
     @protect()
-    @read_operation
+    @read_operation(compute=False)
     def count(self):
         """Count distinct IPs matching structured search or poll the caller's count."""
         data = payload({"query", "from_ts", "to_ts", "count_id"})
@@ -237,9 +311,12 @@ class DiscoveryApi(BaseApi):
             criteria, valid, error, limit = KVSearchView().parse_search_query(query)
             if not valid:
                 raise DiscoveryError(error or "Invalid query")
-            state = start_count(app.config, owner, criteria, window(data, query), limit)
+            with compute_slot():
+                state = start_count(
+                    app.config, owner, criteria, window(data, query), limit
+                )
             if state is None:
-                raise DiscoveryError("Count busy; retry later", 503)
+                raise DiscoveryError("Count busy; retry later", 503, "discovery_busy")
         if state["status"] == "failed":
             raise DiscoveryError(
                 "Count failed; start a new count or narrow the date range", 500
@@ -402,7 +479,7 @@ class DiscoveryApi(BaseApi):
 
     @expose("/search_help", methods=["GET"])
     @protect()
-    @read_operation
+    @read_operation(compute=False)
     def search_help(self):
         """Expose the deployed parser vocabulary rather than a copied MCP grammar."""
         return {
@@ -433,6 +510,12 @@ class DiscoveryApi(BaseApi):
                 "The request limit sets page size. Query keyword limit:N stops after N distinct IPs "
                 "across pages. Continue until next_cursor is null, including after an empty window."
             ),
+            "async_search": {
+                "submit": {"async": True},
+                "poll": {"search_id": "<returned ID>"},
+                "page_field": "page",
+                "retry_after_seconds": discovery_search.RETRY_SECONDS,
+            },
             "count": (
                 "Count distinct IPs matching a structured query across the date window. "
                 "Poll running counts with count_id."

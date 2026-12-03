@@ -1,6 +1,7 @@
 """Authenticated discovery contract without live databases or scan backends."""
 
 from contextlib import ExitStack
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -52,7 +53,14 @@ class DiscoveryApiTest(unittest.TestCase):
         )
         self.authorize(False)
         with patch.object(api, "KVrocksIndexer") as backend:
-            for name in ("search", "count", "token_search", "show_ip", "tags", "headers"):
+            for name in (
+                "search",
+                "count",
+                "token_search",
+                "show_ip",
+                "tags",
+                "headers",
+            ):
                 self.assertEqual(self.post(name, {}).status_code, 403)
             self.assertEqual(
                 self.client.get("/api/v1/discovery/search_help").status_code, 403
@@ -317,6 +325,126 @@ class DiscoveryApiTest(unittest.TestCase):
             set(KVSearchView.search_keywords()) | {"since", "http_headval", "limit"},
         )
 
+    def test_async_page_poll_is_independent_idempotent_and_owner_bound(self):
+        """One execution, including a real worker thread and a paged continuation."""
+        self.authorize()
+        jobs = api.discovery_search
+        started, finish = Event(), Event()
+        first = self.page({"192.0.2.1": ["uid"]})
+
+        def slow_page(*_args, **_kwargs):
+            started.set()
+            if not finish.wait(5):
+                raise AssertionError("Submission or polling waited for the worker")
+            return first.copy()
+
+        with patch.object(
+            jobs, "_storage", return_value=self._job_storage()
+        ), patch.object(api, "KVrocksIndexer"), patch.object(
+            KVSearchView, "execute_search_page", side_effect=slow_page
+        ) as execute:
+            # Occupy one slot. The async page takes the other.
+            with api.compute_slot():
+                try:
+                    query = "port:443 AND tag:proto:tls AND fqdn_requested.lk:. since:1 limit:15"
+                    ack = self.post(
+                        "search", {"query": query, "limit": 15, "async": True}
+                    )
+                    self.assertEqual(ack.status_code, 200, ack.json)
+                    job = ack.json["result"]
+                    self.assertEqual(job["status"], "queued")
+                    self.assertTrue(started.wait(2))
+                    handle = {"search_id": job["search_id"]}
+                    self._check_busy_readers(handle)
+                finally:
+                    finish.set()
+                    jobs.PENDING.join()
+            done = self.post("search", handle).json["result"]
+            self.assertEqual(done["status"], "done")
+            self.assertEqual(done["page"]["results"], first["results"])
+            self.assertEqual(self.post("search", handle).json["result"], done)
+            execute.assert_called_once()
+            args = execute.call_args
+            self.assertEqual((args.args[0], args.kwargs["limit"]), (query, 15))
+            execute.side_effect = None
+            execute.return_value = self.page(more=False)
+            next_ack = self.post(
+                "search",
+                {"async": True, "cursor": done["page"]["next_cursor"], "limit": 4},
+            )
+            jobs.PENDING.join()
+            next_page = self.post(
+                "search", {"search_id": next_ack.json["result"]["search_id"]}
+            )
+            self.assertIsNone(next_page.json["result"]["page"]["next_cursor"])
+            self.assertEqual(execute.call_args.args, args.args)
+            self.assertEqual(execute.call_args.kwargs["seen_ips"], ["192.0.2.1"])
+            self.assertEqual(execute.call_args.kwargs["limit"], 4)
+
+    @staticmethod
+    def _job_storage():
+        """Share job state across independent request and worker threads."""
+        raw = Mock()
+        stored = {}
+        raw.set.side_effect = (
+            lambda key, value, **_kw: stored.update({key: value}) or True
+        )
+        raw.get.side_effect = stored.get
+        return raw
+
+    def _check_busy_readers(self, handle):
+        """Control calls still work while the two compute slots are occupied."""
+        for _ in range(2):
+            running = self.post("search", handle).json["result"]
+            self.assertEqual(running["status"], "running")
+            self.assertGreater(running["retry_after_seconds"], 0)
+        busy = self.post("search", {"query": "port:80"})
+        self.assertEqual((busy.status_code, busy.json["code"]), (503, "discovery_busy"))
+        self.assertEqual(
+            self.client.get("/api/v1/discovery/search_help").status_code,
+            200,
+        )
+        self.owner.id += 1
+        self.assertEqual(self.post("search", handle).status_code, 410)
+        self.owner.id -= 1
+        self.assertEqual(self.post("search", {**handle, "limit": 1}).status_code, 400)
+        with patch.object(
+            api, "read_count", return_value={"status": "done", "count": 1}
+        ):
+            count = self.post("count", {"count_id": "f" * 32})
+            self.assertEqual(count.json["result"]["count"], 1)
+
+    def test_async_admission_permission_and_codes(self):
+        """Reject invalid requests early; distinguish queue saturation and lost storage."""
+        self.authorize()
+        jobs = api.discovery_search
+        with patch.object(jobs, "submit", return_value=None) as submit:
+            for data in (
+                {"async": 1, "query": "port:443"},
+                {"async": True, "query": "("},
+                {"search_id": "bad"},
+            ):
+                self.assertEqual(self.post("search", data).status_code, 400)
+            submit.assert_not_called()
+            busy = self.post("search", {"async": True, "query": "port:443"})
+            self.assertEqual((busy.status_code, busy.json["code"]), (429, "queue_full"))
+            self.assertIn("Retry-After", busy.headers)
+        with patch.object(jobs, "poll", side_effect=RuntimeError("secret")):
+            failed = self.post("search", {"search_id": "1" * 32})
+            self.assertEqual(
+                (failed.status_code, failed.json["code"]), (503, "backend_unavailable")
+            )
+            self.assertNotIn("secret", failed.get_data(as_text=True))
+        with patch.object(jobs, "poll", return_value={"status": "expired"}):
+            self.assertEqual(
+                self.post("search", {"search_id": "1" * 32}).json["status"], "expired"
+            )
+        with patch.object(jobs, "poll", return_value=None):
+            expired = self.post("search", {"search_id": "1" * 32})
+            self.assertEqual(
+                (expired.status_code, expired.json["code"]), (410, "search_expired")
+            )
+
     def test_budgets_fail_explicitly_and_backend_errors_are_redacted(self):
         """Never convert backend failure/truncation into a successful empty result."""
         self.authorize()
@@ -337,7 +465,7 @@ class DiscoveryApiTest(unittest.TestCase):
         with patch.object(api, "SLOTS") as slots:
             slots.acquire.return_value = False
             self.assertEqual(
-                self.client.get("/api/v1/discovery/search_help").status_code, 503
+                self.client.get("/api/v1/discovery/search_help").status_code, 200
             )
 
 

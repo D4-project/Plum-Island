@@ -41,6 +41,31 @@ An old Masscan report without a marker is intentionally treated as Nmap. New
 ingestion uses the explicit report metadata; replacing a retained document with
 an unmarked Nmap observation removes its previous Masscan membership.
 
+## Where structured search runs
+
+Update this table when adding a caller or changing its time window, result
+identity, or stopping condition. To audit callers, search the tree for
+`execute_search_page`, `execute_search(`, `CandidatePlanner`,
+`observation_batches` and `first_scan_candidate`.
+
+| Caller | Entry point | Output and stopping condition |
+| --- | --- | --- |
+| Search Scans and target detail results | `KVSearchView.query` → `execute_search_page` | Distinct IP rows and matching UIDs, one adaptive last-seen window per page |
+| Discovery API / Virion | `DiscoveryApi.search` → `_search_page` → `execute_search_page` | Same page, synchronous or owner-scoped asynchronous retrieval with a signed continuation |
+| Discovery totals | `DiscoveryApi.count` → `discovery_count.count_ips` | Scalar distinct IP count over the last-seen window. Stops at an explicit result cap |
+| Search exports (JSON, IPs, resolved targets) | `KVSearchView.export` and export workers → `execute_search` | Full interval-overlap results subject to the query’s result cap |
+| Report previews and scheduled reports | `_build_report`, `_build_due_report` → `execute_search` | Results in the report interval and, when requested, its comparison interval |
+| Filtered profile validation (GUI and API) | `validate_profile_search_query` → `first_scan_candidate` / `filtered_candidates` | First eligible configured target, or a preview of up to five target–port pairs |
+| Filtered profile cycle | `task_prepare_filtered_scans` → `prepare_cycle` → `chronological_observation_batches` | Frozen last-seen window. Selected configured IPs or requested FQDNs and their matching ports are checkpointed in `FilteredWorkStore` |
+
+The scheduler already runs filtered profile preparation asynchronously and
+resumes from a timestamp and tie offset. Discovery's cursor tracks IP rows
+already returned to one authenticated reader. Substituting that page for a
+cycle checkpoint would lose target and port identity. Monitoring can use
+common concepts such as batches examined, current stage and elapsed time.
+Free-text token search queries Meilisearch. Ingestion evaluates tag rules
+against individual documents in memory.
+
 ## Ownership and data flow
 
 The read-only [Discovery API v1](../discovery.md) in `app/discovery_api.py`

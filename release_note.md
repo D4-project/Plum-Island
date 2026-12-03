@@ -1,5 +1,8 @@
 # Unreleased
 
+- Discovery clients can submit a search page in the background and poll it by ID.
+  Polling and query help remain available when both compute slots are busy.
+
 - Add a permission-protected Discovery `count` operation for distinct IPs and
   matching observations. Large counts run in the background and can be polled by ID.
 
