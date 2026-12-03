@@ -19,8 +19,9 @@
                 {% set scripts = observation.port | scanner_scripts %}
                 {% if scripts %}
                     {% for script in scripts %}
+                    {% set audit = script | cipher_audit %}
                     <div class="ip-script-block">
-                        <div class="ip-script-title">{{ script.id or "script" }}</div>
+                        <div class="ip-script-title">{{ "Cipher audit" if audit else script.id or "script" }}</div>
                         {% if script.id == "ssl-cert" %}
                         {% set cert_extensions = script.extensions or {} %}
                         {% set cert_issuer = script.issuer or {} %}
@@ -62,6 +63,22 @@
 {% endif %}{% if cert_extensions.get("X509v3 Key Usage") %}<strong>X509v3 Key Usage:</strong> {{ cert_extensions.get("X509v3 Key Usage") }}
 {% endif %}{% if script.pem %}
 <details class="ip-cert-collapse ip-cert-raw-details"><summary>PEM certificate</summary><pre>{{ script.pem }}</pre></details>{% endif %}</div>
+                        {% elif audit and (audit.summary or audit.details) %}
+                        <div class="panel-body">
+                            {% if audit.summary %}
+                            <div class="lead">
+                                {% for label, value in audit.summary %}
+                                <div><strong>{{ label }}:</strong> {{ value }}</div>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                            {% if audit.details %}
+                            <details class="ip-cert-collapse ip-cert-raw-details">
+                                <summary>Details</summary>
+                                <pre>{{ audit.details }}</pre>
+                            </details>
+                            {% endif %}
+                        </div>
                         {% elif script.output %}
                         <pre>{{ script.output }}</pre>
                         {% else %}

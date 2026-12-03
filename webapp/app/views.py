@@ -95,6 +95,7 @@ from .utils.index_activity import (
 from .utils.index_reconciliation import reconciliation_status
 from .utils.index_retry import transient_error
 from .utils.ip_links import port_web_scheme
+from .utils.cipher_audit import cipher_audit_display
 from .utils.scanner_reports import display_scripts
 from .utils.ptr_index import read_latest_ptrs, read_ptr_history
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
@@ -687,6 +688,7 @@ def get_target_search_time_range(pk):
 # Add a Functions to jinja
 app.jinja_env.globals["get_job_uid"] = get_job_uid
 app.jinja_env.filters["scanner_scripts"] = display_scripts
+app.jinja_env.filters["cipher_audit"] = cipher_audit_display
 app.jinja_env.globals["masscan_banner_agent_available"] = masscan_banner_agent_available
 app.jinja_env.globals["blocked_masscan_banner_profiles"] = (
     blocked_masscan_banner_profiles

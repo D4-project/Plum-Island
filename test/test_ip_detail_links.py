@@ -8,6 +8,7 @@ import subprocess
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from app.utils.cipher_audit import cipher_audit_display
 from app.utils.scan_ports import read_scan_ports
 from test.test_kvrocks_search import make_indexer
 from types import SimpleNamespace
@@ -289,6 +290,7 @@ class IpDetailLinksTest(unittest.TestCase):
             "unmapped_documents": [],
         }
         environment.filters["scanner_scripts"] = display_scripts
+        environment.filters["cipher_audit"] = cipher_audit_display
         template = environment.get_template("ip_detail.html")
         fragment = template.render(fragment=True, **values)
         self.assertIn('id="ip-scan-group"', fragment)
@@ -350,6 +352,53 @@ class IpDetailLinksTest(unittest.TestCase):
                 self.assertNotIn("masscan-detection", alert)
                 observation["port"]["scripts"] = [script]
                 script["output"] = "<test-banner>"
+
+    def test_cipher_audit_summary_and_closed_details(self):
+        """Show only the audit summary before opening details, including old captures."""
+        environment = Environment(
+            loader=FileSystemLoader(ROOT / "webapp/app/templates"), autoescape=True
+        )
+        environment.filters.update(
+            scanner_scripts=display_scripts, cipher_audit=cipher_audit_display
+        )
+        template = environment.get_template("ip_observation_details.html")
+        legacy = {
+            "output": "\r\n  Post-Quantum Cryptography: False\r\n"
+            "  tls_supported: TLSv1.2, TLSv1.3\r\n"
+            "  sni_requested: <sni.example>\r\n"
+            "  details:\r\n    TLSv1.3:\r\n      sni_requested: <nested-name>"
+        }
+        structured = {
+            "Post-Quantum Cryptography": False,
+            "tls_supported": "TLSv1.2, TLSv1.3",
+            "sni_requested": "<sni.example>",
+            "details": {"TLSv1.3": {"sni_requested": "<nested-name>"}},
+        }
+        for script_id, output in (
+            ("cipher-audit", structured),
+            ("cypher-audit", legacy),
+            ("cypher-list", legacy),
+        ):
+            with self.subTest(script_id=script_id):
+                script = dict(output, id=script_id)
+                html = template.render(observation={"port": {"scripts": [script]}})
+                visible, _, details = html.partition("<details")
+                self.assertIn(">Cipher audit</div>", visible)
+                self.assertIn('<div class="lead">', visible)
+                self.assertIn("Post-Quantum Cryptography:</strong> False", visible)
+                self.assertIn("tls_supported:</strong> TLSv1.2, TLSv1.3", visible)
+                self.assertIn("sni_requested:</strong> &lt;sni.example&gt;", visible)
+                self.assertNotIn("nested-name", visible)
+                self.assertIn("<summary>Details</summary>", details)
+                self.assertIn("&lt;nested-name&gt;", details)
+                self.assertNotIn("open", details.split(">", 1)[0])
+                self.assertNotIn("<sni.example>", html)
+                self.assertNotIn("<nested-name>", html)
+
+        failure = {"id": "cipher-audit", "output": "ERROR: no TLS reply"}
+        html = template.render(observation={"port": {"scripts": [failure]}})
+        self.assertNotIn("ERROR: no TLS reply", html.partition("<details")[0])
+        self.assertIn("ERROR: no TLS reply", html.partition("<details")[2])
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required for cache checks")
     def test_hostname_cache(self):

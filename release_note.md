@@ -1,5 +1,8 @@
 # Unreleased
 
+- Show the TLS audit summary above collapsed details on the IP page. Use
+  `cipher-audit` for new scans and retain support for the previous script ID.
+
 - Discovery clients can submit a search page in the background and poll it by ID.
   Polling and query help remain available when both compute slots are busy.
   Two asynchronous pages can use the existing compute slots concurrently.
