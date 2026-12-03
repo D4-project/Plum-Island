@@ -6,9 +6,17 @@ from itertools import islice
 def _read_batch(indexer, batch):
     """Yield normalized bounds only for selected UIDs still belonging to IPs."""
     membership = indexer.r.pipeline(transaction=False)
+    by_ip = {}
     for ip, uid in batch:
-        membership.sismember(f"ip:{ip}", uid)
-    selected = [pair for pair, present in zip(batch, membership.execute()) if present]
+        by_ip.setdefault(ip, []).append(uid)
+    for ip, uids in by_ip.items():
+        membership.smismember(f"ip:{ip}", uids)
+    selected = [
+        (ip, uid)
+        for (ip, uids), members in zip(by_ip.items(), membership.execute())
+        for uid, present in zip(uids, members)
+        if present
+    ]
     if not selected:
         return
     metadata = indexer.r.pipeline(transaction=False)
@@ -19,7 +27,7 @@ def _read_batch(indexer, batch):
         yield ip, uid, {"first_seen": first_seen, "last_seen": last_seen}
 
 
-def search_timestamps(indexer, results_ip, batch_size=250):
+def search_timestamps(indexer, results_ip, batch_size=500):
     """Read only selected members through the caller's pinned generation.
 
     Membership remains authoritative when UID-to-IP mappings disagree. Each

@@ -533,6 +533,14 @@ Multiple OR groups or values can repeat work. Asynchronous enrichment improves
 time to first display while adding later requests; it does not eliminate total
 history/tag work.
 
+Scoped engine filters check bounded batches of UID membership with
+`SMISMEMBER` when the window is smaller than the Masscan index. Managed
+generations use the same command for batches of logical-key ownership checks.
+UID-to-IP lookups use `MGET` across those resolved keyspaces. Timestamp reads
+group membership checks by IP in batches of up to 500 selected UIDs.
+The date window, implicit Nmap complement, timestamp membership checks and
+result order retain their existing semantics.
+
 The rejected #161 optimization targeted sequential reads in four specific loops. It
 does not implement a new index, a result cache, early server-side set intersection,
 or a cardinality-based planner. Treat those as separate proposals with their own

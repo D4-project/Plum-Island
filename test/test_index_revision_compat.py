@@ -20,6 +20,14 @@ COPY_FIX_BUILD = (
 class StorageRevisionTest(unittest.TestCase):
     """A storage fix must neither invalidate frozen inputs nor hide new code."""
 
+    def test_batched_membership_retains_ptr_storage_revision(self):
+        """A search transport change preserves the current indexing coverage."""
+        self.assertEqual(
+            code_revision(),
+            "c7f71270c04631abe0364e6994b0dc1ab94602780f4209162d41d84d4bcedfd5b3"
+            "52305c66e21f2bf5de7fc2e10e13d3727fb32022abb9786ebb279ce550da84",
+        )
+
     def test_ptr_history_requires_new_document_coverage(self):
         """Sources indexed before PTR history need a reconciliation pass."""
         self.assertNotEqual(

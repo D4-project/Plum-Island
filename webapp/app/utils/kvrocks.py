@@ -17,7 +17,7 @@ except ImportError:
     from ptr_index import merge_ptr_history, queue_ptr_history, read_latest_ptrs
 from datetime import datetime, timezone
 import ipaddress
-from itertools import islice
+from itertools import chain, islice
 import logging
 import re
 import redis
@@ -837,13 +837,14 @@ class KVrocksIndexer:
         else:
             matches = set()
             values = list(candidates)
-            for offset in range(0, len(values), 500):
-                batch = values[offset : offset + 500]
+            for offset in range(0, len(values), 5000):
+                group = values[offset : offset + 5000]
                 pipe = self.r.pipeline(transaction=False)
-                for uid in batch:
-                    pipe.sismember("engine:masscan", uid)
+                for start in range(0, len(group), 500):
+                    pipe.smismember("engine:masscan", group[start : start + 500])
+                membership = chain.from_iterable(pipe.execute())
                 matches.update(
-                    uid for uid, present in zip(batch, pipe.execute()) if present
+                    uid for uid, present in zip(group, membership) if present
                 )
         if engine == "masscan":
             return matches
@@ -1186,30 +1187,18 @@ class KVrocksIndexer:
         return results
 
     def get_ip_from_uids(self, uid_list):
-        """
-        Input: a dict of uid
-        output: a dict of IP with containing related UID
-
-        """
-
-        keys = [f"uid:{uid}" for uid in uid_list]
-        pipe = self.r.pipeline()
-
-        for key in keys:
-            pipe.get(key)
-
-        ips = pipe.execute()
+        """Group UIDs by their stored IP using bounded multi-key reads."""
+        uids = list(uid_list)
+        if not uids:
+            return {}
+        pipe = self.r.pipeline(transaction=False)
+        for offset in range(0, len(uids), 500):
+            pipe.mget(*(f"uid:{uid}" for uid in uids[offset : offset + 500]))
+        ips = chain.from_iterable(pipe.execute())
         ip_map = {}
-
-        for uid, ip in zip(uid_list, ips):
+        for uid, ip in zip(uids, ips):
             if ip:
-                if ip in ip_map:
-                    if isinstance(ip_map[ip], list):
-                        ip_map[ip].append(uid)
-                    else:
-                        ip_map[ip] = [ip_map[ip], uid]
-                else:
-                    ip_map[ip] = [uid]
+                ip_map.setdefault(ip, []).append(uid)
         return ip_map
 
     def get_requested_hostnames_for_uids(self, uid_list):

@@ -54,11 +54,17 @@ class MemoryPipeline:
     def get(self, key):
         self.commands.append(("string", key))
 
+    def mget(self, *keys):
+        self.commands.append(("strings", *keys))
+
     def hgetall(self, key):
         self.commands.append(("hash", key))
 
     def sismember(self, key, uid):
         self.commands.append(("member", key, uid))
+
+    def smismember(self, key, values):
+        self.commands.append(("members", key, *values))
 
     def hmget(self, key, *fields):
         self.commands.append(("fields", key, *fields))
@@ -75,8 +81,12 @@ class MemoryPipeline:
                 result = dict(self.client.hashes.get(key, {}))
             elif kind == "member":
                 result = args[0] in self.client.sets.get(key, set())
+            elif kind == "members":
+                result = [value in self.client.sets.get(key, set()) for value in args]
             elif kind == "fields":
                 result = [self.client.hashes.get(key, {}).get(name) for name in args]
+            elif kind == "strings":
+                result = [self.client.strings.get(name) for name in (key, *args)]
             else:
                 result = self.client.strings.get(key)
             results.append(result)
@@ -89,9 +99,11 @@ class MemoryPipeline:
         names = {
             "set": "SMEMBERS",
             "string": "GET",
+            "strings": "MGET",
             "hash": "HGETALL",
             "count": "SCARD",
             "member": "SISMEMBER",
+            "members": "SMISMEMBER",
             "fields": "HMGET",
         }
         return [((names[command[0]], *command[1:]), {}) for command in self.commands]
@@ -119,6 +131,9 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
     def scard(self, key):
         return self.execute_command("SCARD", key)
 
+    def smismember(self, key, values):
+        return self.execute_command("SMISMEMBER", key, *values)
+
     def zrangebyscore(self, key, minimum, maximum):
         return self.execute_command("ZRANGEBYSCORE", key, minimum, maximum)
 
@@ -129,6 +144,8 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
             return set(self.sets.get(key, set()))
         if command == "SCARD":
             return len(self.sets.get(key, set()))
+        if command == "SMISMEMBER":
+            return [value in self.sets.get(key, set()) for value in args]
         if command == "ZRANGEBYSCORE":
             return {
                 uid
@@ -211,6 +228,42 @@ def sample_indexer():
 class SearchMatchingTest(unittest.TestCase):
     """Preserve UID matching behavior independently of transport strategy."""
 
+    def test_uid_to_ip_mget_spans_generations_in_input_order(self):
+        """Resolve every MGET key, including inherited and tombstoned keys."""
+        active = generation_prefix("active")
+        parent = generation_prefix("parent")
+        store = MemoryClient(
+            {
+                GenerationClient.owned("active"): {"uid:new", "uid:deleted"},
+                GenerationClient.owned("parent"): {"uid:old", "uid:deleted"},
+            }
+        )
+        store.strings = {
+            active + "uid:new": "8.8.8.8",
+            parent + "uid:old": "8.8.8.8",
+            parent + "uid:deleted": "1.1.1.1",
+        }
+        client = GenerationClient(store, "active")
+        client._chain = ["active", "parent"]
+        indexer = make_indexer()
+        indexer.r = client
+        self.assertEqual(
+            indexer.get_ip_from_uids(iter(["old", "deleted", "new", "missing"])),
+            {"8.8.8.8": ["old", "new"]},
+        )
+        self.assertEqual(
+            store.batches[-1][1],
+            [
+                (
+                    "strings",
+                    parent + "uid:old",
+                    active + "uid:deleted",
+                    active + "uid:new",
+                    active + "uid:missing",
+                )
+            ],
+        )
+
     def test_indexed_suggestions_batch_ownership_and_preserve_order(self):
         """Retain the scan limit, ownership and legacy ordering of tag candidates."""
         active = generation_prefix("active")
@@ -252,7 +305,13 @@ class SearchMatchingTest(unittest.TestCase):
         store.batches.clear()
         self.assertEqual(indexer.get_indexed_values("tag", limit=3), expected[:3])
         self.assertLess(len(store.batches), serial_pipelines)
-        self.assertTrue(any(len(commands) > 1 for _, commands in store.batches))
+        self.assertTrue(
+            any(
+                command[0] == "members" and len(command) > 3
+                for _, commands in store.batches
+                for command in commands
+            )
+        )
         self.assertEqual(
             indexer.get_indexed_values("tag", prefix="product:n"),
             ["product:nginx-edge"],
@@ -898,10 +957,10 @@ class SearchConsumerTest(unittest.TestCase):
         self.assertEqual(commands["SMEMBERS"]["direct_calls"], 1)
         # Full criterion set still read; IP membership and timestamps are scalar.
         self.assertEqual(commands["SMEMBERS"]["max_reply_items"], 2)
-        self.assertEqual(commands["SISMEMBER"]["pipeline_calls"], 1)
+        self.assertEqual(commands["SMISMEMBER"]["pipeline_calls"], 1)
         self.assertEqual(commands["HMGET"]["pipeline_calls"], 1)
         self.assertNotIn("HGETALL", commands)
-        self.assertEqual(commands["GET"]["pipeline_calls"], 1)
+        self.assertEqual(commands["MGET"]["pipeline_calls"], 1)
         self.assertEqual(commands["SCARD"]["direct_calls"], 2)
         self.assertGreaterEqual(
             diagnostics["total_ms"], sum(diagnostics["stages_ms"].values())

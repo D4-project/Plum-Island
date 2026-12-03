@@ -55,7 +55,7 @@ class SearchTimestampsTest(unittest.TestCase):
 
     def test_batch_boundaries_and_duplicate_membership(self):
         """Bound replies around empty, full and overflowing scalar batches."""
-        for count in (0, 1, 249, 250, 251, 500, 501, 1001):
+        for count in (0, 1, 499, 500, 501, 1000, 1001):
             with self.subTest(count=count):
                 uids = [f"uid-{number}" for number in range(count)]
                 indexer = make_indexer({"ip:8.8.8.8": set(uids)})
@@ -66,9 +66,16 @@ class SearchTimestampsTest(unittest.TestCase):
                     set(actual["8.8.8.8"]), {*uids, "min_seen", "max_seen"}
                 )
                 self.assertTrue(
-                    all(len(batch) <= 250 for _, batch in indexer.r.batches)
+                    all(len(batch) <= 500 for _, batch in indexer.r.batches)
                 )
-                self.assertEqual(len(indexer.r.batches), 2 * ((count + 249) // 250))
+                memberships = [
+                    command
+                    for _, batch in indexer.r.batches
+                    for command in batch
+                    if command[0] == "members"
+                ]
+                self.assertTrue(all(len(command[2:]) <= 500 for command in memberships))
+                self.assertEqual(len(indexer.r.batches), 2 * ((count + 499) // 500))
 
     def test_backend_error_does_not_return_partial_metadata(self):
         """An unavailable backend remains an error rather than a partial result."""

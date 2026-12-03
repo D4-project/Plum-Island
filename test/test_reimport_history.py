@@ -80,9 +80,18 @@ class MemoryStore:
         """Read a string value."""
         return self.data.get(key)
 
+    def mget(self, *keys):
+        """Read multiple string values in request order."""
+        return [self.get(key) for key in keys]
+
     def smembers(self, key):
         """Provide the smembers test fixture."""
         return set(self.data.get(key, set()))
+
+    def smismember(self, key, values):
+        """Check multiple memberships in request order."""
+        members = self.smembers(key)
+        return [value in members for value in values]
 
     def hset(self, key, mapping):
         """Provide the hset test fixture."""

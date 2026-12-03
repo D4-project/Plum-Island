@@ -12,7 +12,7 @@ from uuid import uuid4
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 import fcntl
 
@@ -20,6 +20,7 @@ CONTROL = "plum:reconciliation:"
 ACTIVE = CONTROL + "active"
 GUI_SEARCH_RECENT = CONTROL + "activity:gui_search_recent"
 READER_SCOPE = ContextVar("plum_index_reader_scope", default=None)
+OWNERSHIP_BATCH_SIZE = 500
 
 
 def generation_identity(client):
@@ -112,12 +113,14 @@ class GenerationClient:
 
     READS = {
         "get",
+        "mget",
         "hget",
         "hgetall",
         "hmget",
         "smembers",
         "scard",
         "sismember",
+        "smismember",
         "sscan",
         "zrangebyscore",
         "zrevrangebyscore",
@@ -128,6 +131,7 @@ class GenerationClient:
         "type",
     }
     WRITES = {"set", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "delete"}
+    MULTI_KEY_COMMANDS = {"delete", "mget"}
 
     def __init__(self, client, generation=None, writable=False):
         self.raw = client
@@ -175,9 +179,17 @@ class GenerationClient:
                 unresolved.clear()
                 break
             pipe = self.raw.pipeline(transaction=False)
-            for key in pending:
-                pipe.sismember(self.owned(generation), key)
-            for key, present in zip(pending, pipe.execute()):
+            owner_key = self.owned(generation)
+            if len(pending) == 1:
+                pipe.sismember(owner_key, pending[0])
+                membership = pipe.execute()
+            else:
+                for offset in range(0, len(pending), OWNERSHIP_BATCH_SIZE):
+                    pipe.smismember(
+                        owner_key, pending[offset : offset + OWNERSHIP_BATCH_SIZE]
+                    )
+                membership = chain.from_iterable(pipe.execute())
+            for key, present in zip(pending, membership):
                 if present:
                     resolved[key] = generation_prefix(generation) + key
                     unresolved.remove(key)
@@ -232,7 +244,7 @@ class GenerationClient:
         for name, args, _kwargs in commands:
             if name not in self.READS | self.WRITES:
                 raise ValueError(f"Unsupported generation command: {name}")
-            selected = args if name == "delete" else args[:1]
+            selected = args if name in self.MULTI_KEY_COMMANDS else args[:1]
             keys.update(selected)
             if name in self.WRITES:
                 writes.update(selected)
@@ -243,7 +255,7 @@ class GenerationClient:
         for name, args, kwargs in commands:
             mapped = (
                 tuple(resolved[key] for key in args)
-                if name == "delete"
+                if name in self.MULTI_KEY_COMMANDS
                 else (resolved[args[0]], *args[1:])
             )
             getattr(pipe, name)(*mapped, **kwargs)

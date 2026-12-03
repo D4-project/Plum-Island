@@ -14,6 +14,18 @@ from search_plan import CandidatePlanner
 class EngineIndexTest(TestCase):
     """Regression checks for engine index test."""
 
+    def test_scoped_engine_reads_keep_masscan_and_nmap_complement(self):
+        """Check multiple candidates in one call when the Masscan index is larger."""
+        indexer = make_indexer(
+            {"engine:masscan": {"bound", "left", "right", "out-of-range"}}
+        )
+        scope = {"bound", "implicit-nmap"}
+        self.assertEqual(indexer.get_engine_uids("masscan", scope), {"bound"})
+        (command,) = indexer.r.batches[-1][1]
+        self.assertEqual(command[:2], ("members", "engine:masscan"))
+        self.assertEqual(set(command[2:]), scope)
+        self.assertEqual(indexer.get_engine_uids("nmap", scope), {"implicit-nmap"})
+
     def raw(self, engine=None):
         """Provide the raw test fixture."""
         result = {
