@@ -1,5 +1,8 @@
 # Unreleased
 
+- Tag VNC as `proto:vnc` and `type:remote-access` when a port banner starts
+  with `RFB 0`, including Nmap and Masscan observations on any port.
+
 - Seek the requested value prefix directly in Kvrocks for `.bg` and `.begin`
   in Search Scans, Discovery and exports. Keep frozen retag revisions compatible.
 - Use per-observation titles, HTTP server values and banners for `.lk` searches
