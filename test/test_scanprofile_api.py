@@ -147,13 +147,22 @@ class ProfileRestTest(ProfileApiFixture):
         with patch(
             "app.views.first_scan_candidate",
             return_value=(object(), "ip", "8.8.8.8", {443}),
-        ):
+        ) as probe:
             response = self.client.post(
                 self.url,
                 headers=self.admin,
-                json={"name": "filter only", "search_query": "tag:vendor:nginx"},
+                json={
+                    "name": "filter only",
+                    "search_query": "LIMIT:2 tag:vendor:nginx TARGET:IPv4",
+                },
             )
         self.assertEqual(response.status_code, 201, response.json)
+        self.assertEqual(
+            response.json["result"]["search_query"],
+            "tag:vendor:nginx target:ipv4 limit:2",
+        )
+        options = probe.call_args.kwargs["options"]
+        self.assertEqual((options.kind, options.limit), ("ipv4", 2))
         self.assertEqual(response.json["result"]["port_ids"], [])
         path = self.url + str(response.json["result"]["id"])
         response = self.client.put(

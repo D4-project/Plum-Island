@@ -108,6 +108,7 @@ from .utils.search_query import (
 )
 from .utils.search_plan import CandidatePlanner, build_plan
 from .utils.search_existence import BATCH_SIZE, evaluate_observation_batch, plan_terms
+from .utils.filtered_query import compile_filtered_query
 from .utils.filtered_scans import (
     _matching_ports,
     first_scan_candidate,
@@ -5088,10 +5089,9 @@ def validate_profile_search_query(query, require_candidate=True, *, preview=Fals
     if len(query) > 2048:
         raise ValueError("Search query must be at most 2048 characters.")
     search = KVSearchView()
-    query = validate_report_query(_normalize_profile_port(query), search)
-    criteria, valid, error = search.parse_query(query, allow_since_directive=True)
-    if not valid:
-        raise ValueError(error)
+    query, criteria, options = compile_filtered_query(
+        _normalize_profile_port(query), search, normalize=True
+    )
     # pylint: disable=protected-access
     days, _, _ = search._extract_since_days(query)
     if days is not None and days > 90:
@@ -5114,6 +5114,7 @@ def validate_profile_search_query(query, require_candidate=True, *, preview=Fals
                 window["to_ts"],
                 config,
                 timeout=3,
+                options=options,
             )
             pairs = set()
             try:
@@ -5133,6 +5134,7 @@ def validate_profile_search_query(query, require_candidate=True, *, preview=Fals
             window["from_ts"],
             window["to_ts"],
             config,
+            options=options,
         )
     except (MeilisearchApiError, RedisError, TimeoutError, OSError) as error:
         logger.warning("Scan profile search validation unavailable", exc_info=True)
@@ -5219,7 +5221,10 @@ class ScanprofilesView(ModelView):
     add_form_extra_fields = {
         "search_query": StringField(
             "Search query (draft)",
-            description="Validates against historical results. Default window 30 days, maximum 90.",
+            description=(
+                "Default window 30 days, maximum 90. Use target:fqdn, target:ip, "
+                "target:ipv4 or target:ipv6. limit:N caps distinct targets."
+            ),
             validators=[validate_profile_search_query_field],
             render_kw={"class": "form-control", "maxlength": 2048},
         ),

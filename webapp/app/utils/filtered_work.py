@@ -75,7 +75,7 @@ class FilteredWorkStore:  # pylint: disable=too-many-public-methods
         return float(meta["cursor_score"]), int(meta.get("cursor_offset", 0))
 
     def add_candidates(  # pylint: disable=too-many-locals
-        self, candidates, checked, cursor
+        self, candidates, checked, cursor, *, target_count=None
     ):
         """Merge one search page, then publish its replay-safe cursor."""
         merged = {}
@@ -101,15 +101,20 @@ class FilteredWorkStore:  # pylint: disable=too-many-public-methods
                 mapping[identity] = ",".join(map(str, sorted(ports)))
             self.raw.hset(self.keys["candidates"], mapping=mapping)
         score, offset = cursor
-        self.raw.hset(
-            self.keys["meta"],
-            mapping={
-                "checked": int(checked),
-                "retained": self.raw.hlen(self.keys["candidates"]),
-                "cursor_score": score,
-                "cursor_offset": int(offset),
-            },
-        )
+        metadata = {
+            "checked": int(checked),
+            "retained": self.raw.hlen(self.keys["candidates"]),
+            "cursor_score": score,
+            "cursor_offset": int(offset),
+        }
+        if target_count is not None:
+            metadata["target_count"] = target_count
+        self.raw.hset(self.keys["meta"], mapping=metadata)
+
+    def selected_targets(self):
+        """Recover the capped identities from candidates, even after cursor loss."""
+        candidates = map(json.loads, self.raw.hkeys(self.keys["candidates"]))
+        return {(candidate["kind"], candidate["value"]) for candidate in candidates}
 
     def finish_collection(self):  # pylint: disable=too-many-locals
         """Build deterministic work groups from merged candidates."""
@@ -187,11 +192,14 @@ class FilteredWorkStore:  # pylint: disable=too-many-public-methods
         """Return whether every prepared group was consumed."""
         return self.raw.hlen(self.keys["groups"]) == 0
 
-    def counts(self):
+    def counts(self, *, distinct_targets=False):
         """Return lightweight collection progress for UI polling."""
         meta = self.metadata()
+        retained = meta.get("retained", 0)
+        if distinct_targets:
+            retained = meta.get("target_count", retained)
         return {
             "checked": int(meta.get("checked", 0)),
-            "retained": int(meta.get("retained", 0)),
+            "retained": int(retained),
             "stage": meta.get("stage"),
         }

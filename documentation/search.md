@@ -295,6 +295,21 @@ use `(fqdn_requested:a.example OR fqdn_requested:b.example) AND port:443`.
 The profile editor and API also accept `port 443`. A target qualifies when a
 matching observation records that TCP port as open inside the profile's time window.
 
+Filtered scan profiles accept a `target:` modifier for the configured targets
+selected from matching observations:
+
+- `target:fqdn` keeps originally requested hostnames, regardless of their DNS address family.
+- `target:ip` keeps literal IPv4 and IPv6 addresses. Use `target:ipv4` or
+  `target:ipv6` to keep one family.
+- Omit `target:` to keep both configured hostnames and IP addresses.
+
+For example, `nodata since:30 target:fqdn limit:100` selects up to 100 distinct
+configured hostnames from the most recent matching observations. Each chosen
+hostname keeps all matching ports in the time window. Two hostnames sharing an
+IP count separately. A hostname assigned to both Masscan address families
+counts once. Place each modifier once, at the top level of the query. In Search
+Scans, `limit:N` counts distinct result IPs.
+
 ### Field reference
 
 | Field | Modifiers | Description |

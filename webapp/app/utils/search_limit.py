@@ -11,43 +11,52 @@ except ImportError:
     from search_query import iter_criteria, tokenize_query
 
 
-def split_result_limit(query):
-    """Remove one global limit:N directive, keeping quoted predicates intact."""
-    if "limit:" not in query.lower():
+def split_search_modifier(query, name, parse_value):
+    """Remove one whole-query directive while preserving the Boolean terms."""
+    prefix = f"{name}:"
+    if prefix not in query.lower():
         return query, None
     tokens = tokenize_query(query)
-    limit = None
+    value = None
     depth = 0
     removed = set()
     for i, token in enumerate(tokens):
         if token.kind in {"(", ")"}:
             depth += 1 if token.kind == "(" else -1
-        if token.kind != "TERM" or not token.value.lower().startswith("limit:"):
+        if token.kind != "TERM" or not token.value.lower().startswith(prefix):
             continue
-        if limit is not None:
-            raise ValueError("Only one limit: directive is allowed")
+        if value is not None:
+            raise ValueError(f"Only one {prefix} directive is allowed")
         previous = tokens[i - 1].kind if i else None
         following = tokens[i + 1].kind if i + 1 < len(tokens) else None
         if depth or previous in {"NOT", "OR"} or following == "OR":
-            raise ValueError("limit: applies to the whole search")
+            raise ValueError(f"{prefix} applies to the whole search")
         if previous == "AND" and (i < 2 or tokens[i - 2].kind not in {"TERM", ")"}):
             raise ValueError("AND must follow a search term or group")
         if following == "AND" and (
             i + 2 >= len(tokens) or tokens[i + 2].kind not in {"TERM", "(", "NOT"}
         ):
             raise ValueError("AND must precede a search term or group")
-        raw = token.value.partition(":")[2]
-        if not raw.isascii() or not raw.isdecimal() or not raw.strip("0"):
-            raise ValueError("limit: expects a positive integer number of IPs")
-        limit = int(raw)
+        value = parse_value(token.value.partition(":")[2])
         removed.add(i)
         if previous == "AND":
             removed.add(i - 1)
         elif following == "AND":
             removed.add(i + 1)
-    if limit is None:
+    if value is None:
         return query, None
-    return " ".join(t.raw for i, t in enumerate(tokens) if i not in removed), limit
+    return " ".join(t.raw for i, t in enumerate(tokens) if i not in removed), value
+
+
+def split_result_limit(query, *, units="IPs"):
+    """Remove a positive limit:N directive, preserving the existing IP default."""
+
+    def positive_limit(raw):
+        if not raw.isascii() or not raw.isdecimal() or not raw.strip("0"):
+            raise ValueError(f"limit: expects a positive integer number of {units}")
+        return int(raw)
+
+    return split_search_modifier(query, "limit", positive_limit)
 
 
 class LimitedIPSearch:  # pylint: disable=too-few-public-methods

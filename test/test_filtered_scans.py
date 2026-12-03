@@ -24,6 +24,7 @@ from app.models import (
     Targets,
 )
 from app.utils import filtered_scans, scan_cycles
+from app.utils.filtered_query import ScanTargetOptions, compile_filtered_query
 from app.utils.filtered_work import FilteredWorkStore
 from app.utils.tagrules import compile_tag_rule_definition, validate_search_query
 from test.test_scanprofile_api import ProfileApiFixture
@@ -518,6 +519,138 @@ class FilteredScanPreparationTest(unittest.TestCase):
             'banner.lk:"forward port 443" AND port:8443',
         )
 
+    def test_target_types_apply_to_indexed_and_fallback_observations(self):
+        """Keep requested names and literal IPs independently of each other."""
+        ip4 = "8.8.8.8"
+        ip6 = "2606:4700:10::2"
+        name4 = "v4.example.org"
+        name6 = "v6.example.org"
+        reverse = "reverse.example.org"
+        self.db.session.add_all(
+            [Targets(value=value) for value in (name4, name6, reverse)]
+            + [Targets(value="2606:4700:10::/48", is_ip_cidr=True)]
+        )
+        self.db.session.commit()
+        self.indexer.get_requested_hostnames_for_uids.return_value = {"ipv4": [name4]}
+        fallback = self.document("ipv6", 8443)
+        fallback["ip"] = ip6
+        fallback["body"]["hostnames"] = [
+            {"name": name6.upper() + ".", "type": "user"},
+            {"name": reverse, "type": "PTR"},
+        ]
+        meili = Mock()
+        meili.get_document.return_value = fallback
+        criteria = views.KVSearchView().parse_query("banner.lk:hello")[0]
+        cases = {
+            None: {(ip4, 443), (ip6, 8443), (name4, 443), (name6, 8443)},
+            "fqdn": {(name4, 443), (name6, 8443)},
+            "ip": {(ip4, 443), (ip6, 8443)},
+            "ipv4": {(ip4, 443)},
+            "ipv6": {(ip6, 8443)},
+        }
+        with (
+            patch.object(
+                filtered_scans,
+                "observation_batches",
+                return_value=[(None, [("ipv4", ip4, {}), ("ipv6", ip6, {})])],
+            ),
+            patch.object(
+                filtered_scans, "proven_indexed_ports", return_value={"ipv4": {443}}
+            ),
+        ):
+            for kind, expected in cases.items():
+                with self.subTest(kind=kind):
+                    candidates = filtered_scans.filtered_candidates(
+                        self.indexer,
+                        meili,
+                        criteria,
+                        10,
+                        20,
+                        self.app.config,
+                        options=ScanTargetOptions(kind),
+                    )
+                    self.assertEqual(
+                        {
+                            (name, port)
+                            for _, _, name, ports in candidates
+                            for port in ports
+                        },
+                        expected,
+                    )
+
+    def test_target_limit_keeps_older_ports_and_survives_lost_checkpoint(self):
+        """Preview and preparation admit the same two names sharing one IP."""
+        alpha, beta, gamma = (
+            f"{name}.example.org" for name in ("alpha", "beta", "gamma")
+        )
+        older_name = "aardvark.example.org"
+        self.db.session.add_all(
+            [Targets(value=name) for name in (alpha, beta, gamma, older_name)]
+        )
+        cycle = self.db.session.get(ScanProfileCycles, self.cycle_id)
+        cycle.filter_query = "banner.lk:hello target:fqdn limit:2"
+        cycle.scanprofile.scan_tool = "masscan"
+        self.db.session.commit()
+        self.indexer.get_requested_hostnames_for_uids.return_value = {
+            "newest": [gamma, beta, alpha],
+            "other": [older_name],
+            "older": [alpha],
+        }
+        meili = Mock()
+        store = FilteredWorkStore(self.redis, self.cycle_id, 1)
+        original_hset = self.redis.hset
+
+        def lose_checkpoint(key, field=None, value=None, mapping=None):
+            if key == store.keys["meta"] and "cursor_score" in (mapping or {}):
+                raise TimeoutError("checkpoint write interrupted")
+            return original_hset(key, field, value, mapping)
+
+        with (
+            patch.object(views, "KVrocksIndexer", return_value=self.indexer),
+            patch.object(views.client, "index", return_value=meili),
+            patch.object(
+                filtered_scans,
+                "chronological_observation_batches",
+                side_effect=[
+                    self.chronological_batches(["newest", "other", "older"]),
+                    self.chronological_batches(["newest"]),
+                    self.chronological_batches(["other", "older"]),
+                ],
+            ),
+            patch.object(
+                filtered_scans,
+                "proven_indexed_ports",
+                return_value={"newest": {443}, "other": {8443}, "older": {80}},
+            ),
+        ):
+            self.assertEqual(
+                views.validate_profile_search_query(cycle.filter_query, preview=True),
+                [(alpha, 80), (alpha, 443), (beta, 443)],
+            )
+            with (
+                patch.object(self.redis, "hset", side_effect=lose_checkpoint),
+                self.assertRaises(TimeoutError),
+            ):
+                filtered_scans.prepare_cycle(self.cycle_id, meili)
+            self.assertEqual(cycle.preparation_status, "retry")
+            self.assertIsNone(store.checkpoint())
+            self.assertEqual(filtered_scans.prepare_cycle(self.cycle_id, meili), 4)
+
+        self.assertEqual(store.selected_targets(), {("fqdn", alpha), ("fqdn", beta)})
+        self.assertEqual(cycle.scan_unit_count, 4)
+        self.assertEqual(
+            filtered_scans.filter_progress(self.redis, self.cycle_id, 1)["retained"], 2
+        )
+        self.assertEqual(
+            {(group["family"], group["ports"]) for _, group in store.groups()},
+            {
+                (family, ports)
+                for family in ("ipv4", "ipv6")
+                for ports in ("80,443", "443")
+            },
+        )
+        meili.get_document.assert_not_called()
+
     def test_kvrocks_candidate_merge_is_idempotent(self):
         """Replaying one search page does not duplicate its target or ports."""
         target = self.db.session.query(Targets).one()
@@ -536,6 +669,35 @@ class FilteredScanPreparationTest(unittest.TestCase):
                 )
             ],
         )
+
+
+class FilteredScanQueryTest(unittest.TestCase):
+    """Check the profile-specific output modifiers."""
+
+    def test_target_options_share_the_profile_query_grammar(self):
+        """Parse options separately from observation terms and quoted values."""
+        parser = views.KVSearchView()
+        predicates = '( port:443 OR port:80 ) AND banner.lk:"target:ipv4" since:90'
+        query = f"limit:002 AND target:FQDN AND {predicates}"
+        normalized, criteria, options = compile_filtered_query(
+            query, parser, normalize=True
+        )
+        self.assertEqual(normalized, f"{predicates} target:fqdn limit:2")
+        self.assertEqual(criteria, parser.parse_query(predicates, True)[0])
+        self.assertEqual(options, ScanTargetOptions("fqdn", 2))
+        for invalid in (
+            "port:443 target:fqdn target:ip",
+            "port:443 target:hostname",
+            "port:443 limit:0",
+            "port:443 limit:1 limit:2",
+            "port:443 OR target:fqdn",
+            "port:443 OR limit:2",
+            "(port:443 target:fqdn)",
+            "port:443 NOT target:ip",
+            "target:ip AND limit:2",
+        ):
+            with self.subTest(query=invalid), self.assertRaises(ValueError):
+                compile_filtered_query(invalid, parser, normalize=True)
 
 
 class FilteredJobDeletionTest(ProfileApiFixture):

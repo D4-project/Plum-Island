@@ -2,6 +2,7 @@
 
 import ipaddress
 import logging
+import time
 from datetime import timedelta, timezone
 
 from meilisearch.errors import MeilisearchApiError, MeilisearchError
@@ -16,6 +17,12 @@ from app.models import (
     Targets,
 )
 from app.utils.domains import is_hostname_syntax
+from app.utils.filtered_query import (
+    ScanTargetOptions,
+    capped_candidates,
+    compile_filtered_query,
+    eligible_targets,
+)
 from app.utils.filtered_work import FilteredWorkStore
 from app.utils.index_generations import pinned_read
 from app.utils.index_source_recovery import document_not_found
@@ -44,7 +51,7 @@ logger = logging.getLogger("flask_appbuilder")
 
 def filter_progress(raw, cycle_id, revision):
     """Load a small status record without touching the observation index."""
-    return FilteredWorkStore(raw, cycle_id, revision).counts()
+    return FilteredWorkStore(raw, cycle_id, revision).counts(distinct_targets=True)
 
 
 def _configured_targets(ip, hostnames, exact_targets, networks):
@@ -138,6 +145,7 @@ def _page_candidates(  # pylint: disable=too-many-arguments,too-many-positional-
     parser_config,
     selection,
     rules_holder,
+    options=ScanTargetOptions(),
 ):
     """Resolve one bounded observation page to configured target and port sets."""
     exact, networks, rule_records = selection
@@ -154,7 +162,10 @@ def _page_candidates(  # pylint: disable=too-many-arguments,too-many-positional-
             ports = proven[uid]
             if not ports:
                 continue
-            targets = _configured_targets(ip, hostnames.get(uid, []), exact, networks)
+            targets = eligible_targets(
+                _configured_targets(ip, hostnames.get(uid, []), exact, networks),
+                options,
+            )
         else:
             try:
                 document = meili_index.get_document(uid)
@@ -168,7 +179,9 @@ def _page_candidates(  # pylint: disable=too-many-arguments,too-many-positional-
                 for item in (document.get("body") or {}).get("hostnames") or []
                 if isinstance(item, dict) and item.get("type") == "user"
             ]
-            targets = _configured_targets(document.get("ip"), names, exact, networks)
+            targets = eligible_targets(
+                _configured_targets(document.get("ip"), names, exact, networks), options
+            )
             if not targets:
                 continue
             if rules_holder[0] is None:
@@ -177,6 +190,15 @@ def _page_candidates(  # pylint: disable=too-many-arguments,too-many-positional-
         if ports:
             found.extend((*target, ports) for target in targets)
     return found
+
+
+def _limited_observation_pages(pages, progress):
+    """Use the cycle's newest-first order when a cap affects candidate choice."""
+    for plan, observations, _, checked in pages:
+        if progress is not None:
+            progress(checked)
+        if observations:
+            yield plan, observations
 
 
 def filtered_candidates(
@@ -190,27 +212,52 @@ def filtered_candidates(
     *,
     selection=None,
     progress=None,
+    options=ScanTargetOptions(),
 ):  # pylint: disable=too-many-arguments,too-many-positional-arguments
     """Yield validated configured targets and exact matching TCP port sets."""
     selection = selection or _selection_context()
     rules_holder = [None]
-    for plan, observations in observation_batches(
-        indexer, criteria, from_ts, to_ts, timeout, progress=progress
-    ):
-        yield from _page_candidates(
-            indexer,
-            meili_index,
-            plan,
-            observations,
-            criteria,
-            parser_config,
-            selection,
-            rules_holder,
+    selected = set()
+    if options.limit is None:
+        pages = observation_batches(
+            indexer, criteria, from_ts, to_ts, timeout, progress=progress
+        )
+    else:
+        # Rank the observations available now, as cycle preparation does.
+        pages = _limited_observation_pages(
+            chronological_observation_batches(
+                indexer, criteria, from_ts, min(to_ts, int(time.time())), timeout
+            ),
+            progress,
+        )
+    for plan, observations in pages:
+        yield from capped_candidates(
+            _page_candidates(
+                indexer,
+                meili_index,
+                plan,
+                observations,
+                criteria,
+                parser_config,
+                selection,
+                rules_holder,
+                options,
+            ),
+            options.limit,
+            selected,
         )
 
 
 def first_scan_candidate(
-    indexer, meili_index, criteria, from_ts, to_ts, parser_config, timeout=10
+    indexer,
+    meili_index,
+    criteria,
+    from_ts,
+    to_ts,
+    parser_config,
+    timeout=10,
+    *,
+    options=ScanTargetOptions(),
 ):  # pylint: disable=too-many-arguments,too-many-positional-arguments
     """Validate one usable target+port pair without materializing full results."""
     return next(
@@ -222,6 +269,7 @@ def first_scan_candidate(
             to_ts,
             parser_config,
             timeout=timeout,
+            options=options,
         ),
         None,
     )
@@ -272,18 +320,20 @@ def _start_preparation(cycle_id):
     cycle, profile = current
     from app.views import KVSearchView  # pylint: disable=import-outside-toplevel
 
-    criteria, valid, error = KVSearchView().parse_query(
-        cycle.filter_query, allow_since_directive=True
-    )
-    if not valid:
+    try:
+        _, criteria, options = compile_filtered_query(
+            cycle.filter_query, KVSearchView()
+        )
+    except ValueError:
         cycle.preparation_status = "error"
         db.session.commit()
-        raise ValueError(error or "Invalid filtered scan query")
+        raise
 
     fresh = cycle.preparation_status == "pending"
     preparation = (
         cycle.filter_revision,
         criteria,
+        options,
         cycle.filter_from_ts,
         cycle.filter_to_ts,
         profile.scan_tool,
@@ -303,7 +353,7 @@ def prepare_cycle(cycle_id, meili_index):  # pylint: disable=too-many-locals
         preparation = _start_preparation(cycle_id)
         if preparation is None:
             return 0
-        revision, criteria, from_ts, to_ts, scan_tool, fresh = preparation
+        revision, criteria, options, from_ts, to_ts, scan_tool, fresh = preparation
         selection = _selection_context()
         db.session.rollback()
 
@@ -321,6 +371,9 @@ def prepare_cycle(cycle_id, meili_index):  # pylint: disable=too-many-locals
             checked = int(meta.get("checked", 0))
             stage = meta.get("stage", "collecting")
             if stage == "collecting":
+                selected = (
+                    store.selected_targets() if options.limit is not None else set()
+                )
                 for (
                     plan,
                     observations,
@@ -343,9 +396,12 @@ def prepare_cycle(cycle_id, meili_index):  # pylint: disable=too-many-locals
                         parser_config,
                         selection,
                         rules_holder,
+                        options,
                     )
                     work = []
-                    for target_id, kind, value, ports in candidates:
+                    for target_id, kind, value, ports in capped_candidates(
+                        candidates, options.limit, selected
+                    ):
                         if scan_tool == "masscan":
                             families = (
                                 ("ipv4", "ipv6")
@@ -365,7 +421,10 @@ def prepare_cycle(cycle_id, meili_index):  # pylint: disable=too-many-locals
                             for family in families
                         )
                     checked += page_size
-                    store.add_candidates(work, checked, cursor)
+                    target_count = len(selected) if options.limit is not None else None
+                    store.add_candidates(
+                        work, checked, cursor, target_count=target_count
+                    )
                 store.finish_collection()
             elif stage == "grouping":
                 store.finish_collection()
