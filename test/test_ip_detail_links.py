@@ -384,10 +384,12 @@ class IpDetailLinksTest(unittest.TestCase):
                 html = template.render(observation={"port": {"scripts": [script]}})
                 visible, _, details = html.partition("<details")
                 self.assertIn(">Cipher audit</div>", visible)
-                self.assertIn('<div class="lead">', visible)
-                self.assertIn("Post-Quantum Cryptography:</strong> False", visible)
-                self.assertIn("tls_supported:</strong> TLSv1.2, TLSv1.3", visible)
-                self.assertIn("sni_requested:</strong> &lt;sni.example&gt;", visible)
+                self.assertIn(
+                    "<pre>Post-Quantum Cryptography: False\n"
+                    "tls_supported: TLSv1.2, TLSv1.3\n"
+                    "sni_requested: &lt;sni.example&gt;</pre>",
+                    visible,
+                )
                 self.assertNotIn("nested-name", visible)
                 self.assertIn("<summary>Details</summary>", details)
                 self.assertIn("&lt;nested-name&gt;", details)

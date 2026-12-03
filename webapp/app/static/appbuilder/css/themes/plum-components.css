@@ -1323,6 +1323,10 @@ body .ip-host-line { color: #40596b; font-size: 15px; overflow-wrap: anywhere; }
 body .ip-script-block { margin-top: 14px; border: 1px solid #e2e9ee; border-radius: 6px; overflow: hidden; }
 body .ip-script-title { padding: 9px 13px; margin: 0; border-bottom: 1px solid #e6edf1; background: #f8fafb; color: #526878; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 body .ip-script-block > pre, body .ip-script-block > .ip-cert-raw-box { margin: 0; padding: 13px; border: 0; border-radius: 0; background: #fff; color: #344e61; font-size: 15px; line-height: 1.65; }
+body .ip-script-block > .ip-script-details { margin: 0; padding: 0 13px 10px; background: var(--plum-field, #fff); }
+body .ip-script-title + .ip-script-details { padding-top: 10px; }
+body .ip-script-details > summary { color: var(--plum-accent); }
+body .ip-script-details > pre { margin-bottom: 0; }
 body .ip-script-block > .text-muted { padding: 13px; font-size: 15px; }
 body .ip-info-entry { border: 1px solid var(--plum-border, #ddd); border-radius: 7px; background: #fff; overflow: hidden; }
 body .ip-info-title { margin: 0; padding: 12px 16px; border-bottom: 1px solid #e6edf1; background: #f8fafb; color: #526878; font-size: 15px; }

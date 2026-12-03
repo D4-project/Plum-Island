@@ -64,21 +64,15 @@
 {% endif %}{% if script.pem %}
 <details class="ip-cert-collapse ip-cert-raw-details"><summary>PEM certificate</summary><pre>{{ script.pem }}</pre></details>{% endif %}</div>
                         {% elif audit and (audit.summary or audit.details) %}
-                        <div class="panel-body">
-                            {% if audit.summary %}
-                            <div class="lead">
-                                {% for label, value in audit.summary %}
-                                <div><strong>{{ label }}:</strong> {{ value }}</div>
-                                {% endfor %}
-                            </div>
-                            {% endif %}
-                            {% if audit.details %}
-                            <details class="ip-cert-collapse ip-cert-raw-details">
-                                <summary>Details</summary>
-                                <pre>{{ audit.details }}</pre>
-                            </details>
-                            {% endif %}
-                        </div>
+                        {% if audit.summary %}
+                        <pre>{% for label, value in audit.summary %}{{ label }}: {{ value }}{% if not loop.last %}{{ '\n' }}{% endif %}{% endfor %}</pre>
+                        {% endif %}
+                        {% if audit.details %}
+                        <details class="ip-cert-collapse ip-script-details">
+                            <summary>Details</summary>
+                            <pre>{{ audit.details }}</pre>
+                        </details>
+                        {% endif %}
                         {% elif script.output %}
                         <pre>{{ script.output }}</pre>
                         {% else %}
