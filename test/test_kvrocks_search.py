@@ -9,7 +9,8 @@ import time
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+
+from redis import Redis
 
 try:
     from .search_test_paths import ROOT
@@ -18,7 +19,7 @@ except ImportError:
 
 from index_generations import GenerationClient, generation_prefix
 from kvrocks import KVrocksIndexer
-from search_debug import debug_requested, profile_search_page
+from search_debug import profile_search_page
 from search_limit import LimitedIPSearch, split_result_limit
 from search_plan import CandidatePlanner
 from search_query import compile_query
@@ -114,6 +115,8 @@ class MemoryPipeline:
 class MemoryClient:  # pylint: disable=too-many-instance-attributes
     """Minimal deterministic store with observable SCAN/read/pipeline calls."""
 
+    zrevrangebyscore = Redis.zrevrangebyscore
+
     def __init__(self, sets=None):
         self.sets = sets or {}
         self.strings = {}
@@ -139,8 +142,8 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
     def zrangebyscore(self, key, minimum, maximum):
         return self.execute_command("ZRANGEBYSCORE", key, minimum, maximum)
 
-    def zrevrangebyscore(self, key, maximum, minimum, *, start, num, withscores):
-        self.direct_reads.append(("zrev", maximum, minimum, num))
+    def _reverse_score_range(self, key, maximum, minimum, bounds):
+        self.direct_reads.append(("zrev", maximum, minimum, bounds.stop - bounds.start))
         exclusive = str(maximum).startswith("(")
         upper = float(str(maximum).lstrip("("))
         rows = sorted(
@@ -153,14 +156,13 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
             for uid, score in rows
             if score >= minimum and (score < upper or score == upper and not exclusive)
         ]
-        page = selected[start : start + num]
-        return page if withscores else [uid for uid, _ in page]
+        return selected[bounds]
 
     def sscan_iter(self, key, count=10):
         self.direct_reads.append(("sscan", key, count))
         return iter(self.sets.get(key, ()))
 
-    def execute_command(self, command, key, *args):
+    def execute_command(self, command, key, *args, **options):
         """Same dispatch point used by the real protocol client."""
         if command == "SMEMBERS":
             self.direct_reads.append(key)
@@ -175,6 +177,16 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
                 for uid, score in self.sorted_sets.get(key, {}).items()
                 if float(args[0]) <= score <= float(args[1])
             }
+        if command == "ZREVRANGEBYSCORE":
+            maximum, minimum, limit, start, num, *modifiers = args
+            with_scores = options["withscores"]
+            assert limit == "LIMIT" and modifiers == (
+                ["WITHSCORES"] if with_scores else []
+            )
+            page = self._reverse_score_range(
+                key, maximum, minimum, slice(start, start + num)
+            )
+            return page if with_scores else [uid for uid, _ in page]
         if command == "SCAN":
             return 0, self._scan_keys(key, *args)
         raise AssertionError(command)
@@ -586,6 +598,36 @@ class SearchMatchingTest(unittest.TestCase):
         self.assertEqual(indexer.get_uids_by_criteria({}), [])
         self.assertEqual(indexer.get_uids_by_criteria_scoped({}, scope), [])
 
+    def test_address_seed_and_engine_filter_keep_the_same_scope(self):
+        """Union addresses, then apply indexed terms and the implicit Nmap filter."""
+        indexer = make_indexer(
+            {
+                "ip:192.0.2.1": {"masscan"},
+                "net:198.51.100.0/24": {"nmap", "off-port"},
+                "engine:masscan": {"masscan"},
+                "port:443": {"masscan", "nmap", "outside"},
+            }
+        )
+        criteria = {
+            "ip": "192.0.2.1",
+            "net": ["198.51.100.0/24"],
+            "port": "443",
+            "engine": "nmap",
+        }
+        self.assertEqual(set(indexer.get_uids_by_criteria(criteria)), {"nmap"})
+        self.assertEqual(
+            set(indexer.get_uids_by_criteria_scoped(criteria, {"nmap", "outside"})),
+            {"nmap"},
+        )
+        indexer.r.direct_reads.clear()
+        indexer.r.scans.clear()
+        empty_address = {"ip": "192.0.2.2", "port.bg": "44"}
+        self.assertEqual(
+            indexer.get_uids_by_criteria_scoped(empty_address, {"nmap"}), []
+        )
+        self.assertEqual(indexer.r.direct_reads, ["ip:192.0.2.2"])
+        self.assertEqual(indexer.r.scans, [])
+
     def test_ip_network_union_and_narrow_network_filter(self):
         indexer = sample_indexer()
         criteria = {
@@ -797,435 +839,6 @@ def isolated_search_view(indexer):
         None,
     )
     return result
-
-
-class SearchConsumerTest(unittest.TestCase):
-    """Real view execution, real indexer, in-memory backend with explicit UID sets."""
-
-    def setUp(self):
-        self.indexer = make_indexer()
-        self.view = isolated_search_view(self.indexer)
-        self.add_doc("u1", "8.8.8.8", 100, 200, "nginx", "443")
-        self.add_doc("u2", "8.8.8.8", 100, 200, "apache", "80")
-        self.add_doc("u3", "9.9.9.9", 200, 300, "apache", "443")
-        self.add_doc("span", "1.1.1.1", 50, 350, "nginx", "443")
-
-    def add_doc(
-        self, uid, ip, first, last, server, port
-    ):  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        client = self.indexer.r
-        for key in (f"ip:{ip}", f"http_server:{server}", f"port:{port}", "all_uids"):
-            client.sets.setdefault(key, set()).add(uid)
-        client.sets.setdefault("all_ips", set()).add(ip)
-        client.strings[f"uid:{uid}"] = ip
-        client.hashes[f"doc:{uid}"] = {"ip": ip, "first_seen": first, "last_seen": last}
-        client.sorted_sets.setdefault("first_seen_index", {})[uid] = first
-        client.sorted_sets.setdefault("last_seen_index", {})[uid] = last
-
-    def test_query_limit_stops_at_distinct_ips_across_windows_and_pages(self):
-        self.add_doc("older", "7.7.7.7", 50, 180, "nginx", "443")
-        query = "port:443 limit:2"
-        first = self.view.execute_search_page(query, 0, 300, limit=1)
-        self.assertEqual(list(first["results"]), ["9.9.9.9"])
-        self.assertTrue(first["pagination"]["has_more"])
-        final = self.view.execute_search_page(
-            query, 0, 300, seen_ips=first["results"], limit=1
-        )
-        self.assertEqual(list(final["results"]), ["8.8.8.8"])
-        self.assertFalse(final["pagination"]["has_more"])
-        self.assertIsNone(final["pagination"]["next_cursor"])
-        self.add_doc("recent", "6.6.6.6", 40, 100000, "nginx", "443")
-        first = self.view.execute_search_page(query, 0, 100000)
-        self.assertEqual(list(first["results"]), ["6.6.6.6"])
-        final = self.view.execute_search_page(
-            query,
-            0,
-            100000,
-            cursor_ts=first["pagination"]["next_cursor"],
-            seen_ips=first["results"],
-        )
-        self.assertEqual(list(final["results"]), ["1.1.1.1"])
-        self.assertFalse(final["pagination"]["has_more"])
-
-    def test_query_limit_breaks_ties_and_preserves_history_without_older_scan(self):
-        for i in range(1, 80):
-            self.add_doc(f"tie{i}", f"5.5.5.{i}", 100, 400, "nginx", "443")
-        self.add_doc("other", "5.5.5.1", 50, 100, "nginx", "443")
-        full = self.view.execute_search_page("port:443", 50, 400)["results"]
-        limited = self.view.execute_search_page("port:443 AND LIMIT:1", 50, 400)
-        self.assertEqual(list(limited["results"]), list(full)[:1])
-        self.assertEqual(set(limited["results"]["5.5.5.1"]), {"tie1", "other"})
-        self.assertEqual(
-            [
-                r
-                for r in self.indexer.r.direct_reads
-                if isinstance(r, tuple) and r[0] == "zrev"
-            ],
-            [("zrev", 400, 50, 32), ("zrev", 400, 400, 64)],
-        )
-        self.assertIn(("sscan", "ip:5.5.5.1", 256), self.indexer.r.direct_reads)
-        self.assertFalse(limited["pagination"]["has_more"])
-
-    def test_query_limit_export_preserves_date_overlap_and_missing_results(self):
-        for query in (
-            "port:443",
-            "http_server.bg:nginx",
-            "port:443 AND NOT http_server:apache",
-        ):
-            full = self.view.execute_search(query, 200, 300)["results"]
-            limited = self.view.execute_search(query + " limit:1", 200, 300)["results"]
-            self.assertEqual(list(limited), list(full)[:1])
-            self.assertEqual(
-                set(next(iter(limited.values()))), set(next(iter(full.values())))
-            )
-        missing = self.view.execute_search_page("port:999 limit:3", 0, 300)
-        self.assertEqual(missing["results"], {})
-        self.assertFalse(missing["pagination"]["has_more"])
-
-    def test_limit_probes_large_tag_and_banner_sets_and_reuses_prefix(self):
-        client = self.indexer.r
-        unrelated = {f"outside-{i}" for i in range(500)}
-        client.sets["tag:proto:vnc"] = unrelated | {"u1"}
-        client.sets["banner:rfb 003.008"] = unrelated | {"u1"}
-        for i in range(70):
-            uid = f"recent-{i}"
-            self.add_doc(uid, f"5.5.5.{i}", 300, 400, "other", "80")
-            client.sets["tag:proto:vnc"].add(uid)
-        query = 'tag:proto:vnc banner.bg:"RFB 0" limit:1'
-        result = self.view.execute_search_page(query, 0, 400)
-        self.assertEqual(list(result["results"]), ["8.8.8.8"])
-        self.assertNotIn("tag:proto:vnc", client.direct_reads)
-        self.assertNotIn("banner:rfb 003.008", client.direct_reads)
-        self.assertEqual(client.scans.count(("banner:rfb 0*", None)), 1)
-
-    def test_requested_hostname_substring_avoids_repeated_catalogue_scans(self):
-        store = self.indexer.r
-        query = "tag:proto:tls AND port:443 AND fqdn_requested.lk:."
-        for i in range(400):
-            uid = f"host-{i}"
-            self.add_doc(uid, f"192.0.2.{i % 200}", 1, 1000 - i, "", "443")
-            store.sets.setdefault("tag:proto:tls", set()).add(uid)
-            store.strings[f"coverage:{uid}"] = "profile"
-            if i >= 300 or i == 195:
-                name = f"host-{i}.example"
-                store.sets[f"fqdn_requesteds:{uid}"] = {name}
-                store.sets[f"fqdn_requested:{name}"] = {uid}
-        full = self.view.execute_search_page(query, 1, 1000)["results"]
-        expected = list(full)[:15]
-        managed_reader(self.indexer)
-        for forward_only in (False, True):
-            with self.subTest(forward_only=forward_only):
-                if forward_only:
-                    del store.strings["coverage:host-0"]
-                    del store.sets["fqdn_requesteds:host-195"]
-                    del store.strings["coverage:host-195"]
-                store.scans.clear()
-                page = self.view.execute_search_page(
-                    query + " limit:15", 1, 1000, limit=15
-                )
-                self.assertEqual(list(page["results"]), expected)
-                for ip in expected:
-                    self.assertEqual(set(page["results"][ip]), set(full[ip]))
-                self.assertIsNone(page["pagination"]["next_cursor"])
-                self.assertEqual(len(store.scans), int(forward_only))
-
-    def test_total_limit_is_a_search_directive(self):
-        valid = 'http_title:"text limit:0" OR port:443 since:7 AND LIMIT:25'
-        _, ok, error, cap = self.view.parse_search_query(valid)
-        self.assertTrue(ok, error)
-        self.assertEqual(cap, 25)
-        for query in (
-            "limit:0",
-            "limit:-1",
-            "limit:hi",
-            "limit:２",
-            "limit:1 limit:2",
-            "OR limit:1",
-            "NOT limit:5",
-            "(limit:3)",
-            "limit:3 AND",
-        ):
-            with self.subTest(query=query):
-                self.assertFalse(self.view.parse_search_query("port:443 " + query)[1])
-        self.assertFalse(self.view.parse_search_query("limit:4")[1])
-        self.assertFalse(
-            self.view.parse_query("port:443 limit:4", for_tag_rule=True)[1]
-        )
-
-    def test_or_and_case_normalization_and_same_ip_separation(self):
-        full = self.view.execute_search(
-            "http_server.bg:NGINX OR http_server.lk:apache port:443", 200, 300
-        )
-        self.assertTrue(full["status"])
-        self.assertEqual(
-            {uid for uids in full["results"].values() for uid in uids},
-            {"u1", "u3", "span"},
-        )
-        self.assertEqual(
-            self.view.execute_search("http_server.bg:nginx port:80", 200, 300)[
-                "results"
-            ],
-            {},
-        )
-
-    def test_overlap_export_path_and_last_seen_page_remain_distinct(self):
-        full = self.view.execute_search("http_server.lk:n", 200, 300)
-        page = self.view.execute_search_page("http_server.lk:n", 200, 300)
-        self.assertEqual(set(full["results"]), {"8.8.8.8", "1.1.1.1"})
-        self.assertEqual(page["results"], {"8.8.8.8": ["u1"]})
-        self.assertEqual(page["timestamps"]["8.8.8.8"]["max_seen"], 200)
-
-    def test_prefix_disjunction_and_exclusion_through_debug_page_and_export(self):
-        self.indexer.r.sets.update(
-            {
-                "http_title:aem sign in": {"u1", "span"},
-                "http_title:aem sign in admin": {"u2"},
-                "http_title:crxde lite": {"u3"},
-                "http_title:welcome to crxde lite": {"u2"},
-            }
-        )
-        query = '(http_title.bg:"AEM Sign In" OR http_title.begin:"CRXDE Lite") AND NOT port:80'
-        full = self.view.execute_search(query, 200, 300)
-        page = self.view.execute_search_page(query + " debug", 200, 300, limit=1)
-        self.assertEqual(set(full["results"]), {"1.1.1.1", "8.8.8.8", "9.9.9.9"})
-        self.assertEqual(page["results"], {"9.9.9.9": ["u3"]})
-        self.assertTrue(page["pagination"]["stopped_in_window"])
-        next_page = self.view.execute_search_page(
-            query, 200, 300, cursor_ts=300, seen_ips={"9.9.9.9"}, limit=1
-        )
-        self.assertEqual(next_page["results"], {"8.8.8.8": ["u1"]})
-        self.assertFalse(next_page["pagination"]["has_more"])
-        self.assertEqual(
-            [pattern for pattern, _ in self.indexer.r.scans],
-            ["http_title:aem sign in*", "http_title:crxde lite*"] * 3,
-        )
-
-    def test_scoped_substring_preserves_pages_and_exports_after_an_exact_seed(self):
-        store = managed_reader(self.indexer)
-        for uid, value in (
-            ("u1", "nginx"),
-            ("u2", "apache"),
-            ("u3", "apache"),
-            ("span", "nginx"),
-        ):
-            store.sets[f"http_servers:{uid}"] = {value}
-            store.strings[f"coverage:{uid}"] = "profile"
-        query = "port:443 AND (http_server.lk:ginx OR http_server.lk:pache)"
-        page = self.view.execute_search_page(query + " debug", 200, 300, limit=1)
-        full = self.view.execute_search(query, 200, 300)
-        self.assertEqual(page["results"], {"9.9.9.9": ["u3"]})
-        self.assertTrue(page["pagination"]["stopped_in_window"])
-        self.assertNotIn("SCAN", page["debug"]["kvrocks"]["commands"])
-        self.assertEqual(set(full["results"]), {"1.1.1.1", "8.8.8.8", "9.9.9.9"})
-        self.assertEqual(store.scans, [])
-
-    def test_adjacent_windows_and_repeated_ip(self):
-        self.add_doc("recent", "8.8.8.8", 86402, 86402, "nginx", "443")
-        self.add_doc("boundary", "4.4.4.4", 86400, 86400, "nginx", "443")
-        self.add_doc("next", "5.5.5.5", 86399, 86399, "nginx", "443")
-        first = self.view.execute_search_page("http_server.bg:nginx", 0, 172799)
-        self.assertEqual(set(first["results"]), {"8.8.8.8", "4.4.4.4"})
-        self.assertEqual(first["pagination"]["next_cursor"], 86399)
-        second = self.view.execute_search_page(
-            "http_server.bg:nginx",
-            0,
-            172799,
-            cursor_ts=86399,
-            seen_ips=set(first["results"]),
-        )
-        self.assertEqual(set(second["results"]), {"5.5.5.5", "1.1.1.1"})
-        self.assertFalse(second["pagination"]["has_more"])
-
-    def test_over_100_ips_continue_same_window_and_full_export_set(self):
-        for number in range(105):
-            self.add_doc(
-                f"extra{number}", f"10.0.0.{number + 1}", 200, 250, "nginx", "443"
-            )
-        full = self.view.execute_search("http_server.bg:nginx", 200, 300)
-        first = self.view.execute_search_page("http_server.bg:nginx", 200, 300)
-        self.assertEqual(len(full["results"]), 107)
-        self.assertEqual(len(first["results"]), 100)
-        self.assertTrue(first["pagination"]["stopped_in_window"])
-        self.assertEqual(first["pagination"]["next_cursor"], 300)
-        second = self.view.execute_search_page(
-            "http_server.bg:nginx",
-            200,
-            300,
-            cursor_ts=300,
-            seen_ips=set(first["results"]),
-        )
-        self.assertEqual(len(second["results"]), 6)
-        self.assertFalse(set(first["results"]) & set(second["results"]))
-        self.assertEqual(second["pagination"]["next_cursor"], 199)
-        self.assertFalse(second["pagination"]["has_more"])
-
-    def test_debug_preserves_pages_exports_and_transport(self):
-        query = 'http_server.lk:"nginx" OR http_server:apache port:443'
-        for method in (self.view.execute_search_page, self.view.execute_search):
-            for kwargs in ({}, {"cursor_ts": 300, "seen_ips": {"9.9.9.9"}, "limit": 1}):
-                if method == self.view.execute_search and kwargs:
-                    continue
-                with self.subTest(method=method.__name__, kwargs=kwargs):
-                    plain = method(query, 200, 300, **kwargs)
-                    self.indexer.r.direct_reads.clear()
-                    self.indexer.r.scans.clear()
-                    self.indexer.r.batches.clear()
-                    measured = method("debug " + query, 200, 300, **kwargs)
-                    measured_transport = copy.deepcopy(
-                        (
-                            self.indexer.r.direct_reads,
-                            self.indexer.r.scans,
-                            self.indexer.r.batches,
-                        )
-                    )
-                    self.indexer.r.direct_reads.clear()
-                    self.indexer.r.scans.clear()
-                    self.indexer.r.batches.clear()
-                    method(query, 200, 300, **kwargs)
-                    self.assertEqual(
-                        measured_transport,
-                        (
-                            self.indexer.r.direct_reads,
-                            self.indexer.r.scans,
-                            self.indexer.r.batches,
-                        ),
-                    )
-                    self.assertNotIn("debug", plain)
-                    measured.pop("debug", None)
-                    measured.pop("processingTimeMs")
-                    plain.pop("processingTimeMs")
-                    self.assertEqual(measured, plain)
-                    self.assertNotIn("execute_command", vars(self.indexer.r))
-                    self.assertNotIn("pipeline", vars(self.indexer.r))
-
-    def test_scoped_history_preserves_previous_full_and_paged_responses(self):
-        # Many tied IPs force limit+1 continuation. Unrelated, newer history must
-        # not change sorting; spanning intervals still differ between page/export.
-        for number in range(105):
-            ip = f"10.0.0.{number + 1}"
-            self.add_doc(f"extra{number}", ip, 200, 250, "nginx", "443")
-            self.add_doc(f"history{number}", ip, 1, 900, "apache", "80")
-        # Incomplete indexes: preserve omission from timestamps without changing
-        # matching UID results, and preserve null timestamps for missing docs.
-        self.indexer.r.sets["ip:8.8.8.8"].remove("u1")
-        del self.indexer.r.hashes["doc:u3"]
-        self.indexer.r.hashes["doc:extra0"] = {"first_seen": "invalid"}
-
-        def previous_timestamps(indexer, results_ip):
-            """Independent reference: full history, then matching UID bounds."""
-            result = {}
-            for ip, uids in results_ip.items():
-                history = indexer.get_timestamp_for_ip(ip)
-                selected = {uid: history[uid] for uid in uids if uid in history}
-                first = [row["first_seen"] for row in selected.values()]
-                last = [row["last_seen"] for row in selected.values()]
-                selected["min_seen"] = min(
-                    (value for value in first if value is not None), default=None
-                )
-                selected["max_seen"] = max(
-                    (value for value in last if value is not None), default=None
-                )
-                result[ip] = selected
-            return result
-
-        query = "http_server.bg:nginx OR http_server:apache port:443"
-
-        for method in (self.view.execute_search, self.view.execute_search_page):
-            seen = set()
-            for _ in range(2 if method == self.view.execute_search_page else 1):
-                kwargs = (
-                    {"cursor_ts": 300, "seen_ips": seen}
-                    if method == self.view.execute_search_page
-                    else {}
-                )
-                with patch.object(
-                    self.view,
-                    "_build_timestamp_array",
-                    side_effect=previous_timestamps,
-                ):
-                    # The old path reads all metadata and filters in the view.
-                    previous = method(query, 200, 300, **kwargs)
-                current = method(query, 200, 300, **kwargs)
-                previous.pop("processingTimeMs")
-                current.pop("processingTimeMs")
-                self.assertEqual(current, previous)
-                # Dict equality ignores key order; check the visible IP order too.
-                self.assertEqual(list(current["results"]), list(previous["results"]))
-                seen.update(current["results"])
-        self.assertFalse(current["pagination"]["has_more"])
-
-    def test_debug_continuation_beyond_100_ips(self):
-        for number in range(105):
-            self.add_doc(
-                f"extra{number}", f"10.0.0.{number + 1}", 200, 250, "nginx", "443"
-            )
-        seen = set()
-        for expected_size in (100, 6):
-            plain = self.view.execute_search_page(
-                "http_server.bg:nginx", 200, 300, cursor_ts=300, seen_ips=seen
-            )
-            measured = self.view.execute_search_page(
-                "debug http_server.bg:nginx", 200, 300, cursor_ts=300, seen_ips=seen
-            )
-            self.assertEqual(len(measured["results"]), expected_size)
-            self.assertEqual(plain["results"], measured["results"])
-            self.assertEqual(plain["pagination"], measured["pagination"])
-            self.assertEqual(measured["debug"]["counts"]["returned_ips"], expected_size)
-            seen.update(measured["results"])
-
-    def test_debug_counts_full_sets_but_only_matching_ip_metadata(self):
-        data = self.view.execute_search_page("http_server.lk:nginx debug", 200, 300)
-        diagnostics = data["debug"]
-        self.assertEqual(diagnostics["window"], {"from_ts": 200, "to_ts": 300})
-        self.assertEqual(diagnostics["counts"]["window_uids"], 3)
-        self.assertEqual(diagnostics["counts"]["matched_uids"], 1)
-        self.assertEqual(diagnostics["counts"]["candidate_ips"], 1)
-        self.assertEqual(diagnostics["counts"]["returned_ips"], 1)
-        commands = diagnostics["kvrocks"]["commands"]
-        self.assertEqual(commands["SCAN"]["reply_items"], 2)
-        self.assertEqual(commands["SCAN"]["direct_calls"], 1)
-        self.assertEqual(commands["SMEMBERS"]["direct_calls"], 1)
-        # Full criterion set still read; IP membership and timestamps are scalar.
-        self.assertEqual(commands["SMEMBERS"]["max_reply_items"], 2)
-        self.assertEqual(commands["SMISMEMBER"]["pipeline_calls"], 1)
-        self.assertEqual(commands["HMGET"]["pipeline_calls"], 1)
-        self.assertNotIn("HGETALL", commands)
-        self.assertEqual(commands["MGET"]["pipeline_calls"], 1)
-        self.assertEqual(commands["SCARD"]["direct_calls"], 2)
-        self.assertGreaterEqual(
-            diagnostics["total_ms"], sum(diagnostics["stages_ms"].values())
-        )
-        self.assertIn("ip_history_timestamps", diagnostics["stages_ms"])
-        # Diagnostics contain aggregates, never keys, IPs, UIDs or field values.
-        for private in ("8.8.8.8", "nginx", "u1", "http_server:"):
-            self.assertNotIn(private, str(diagnostics))
-
-    def test_debug_directive_and_invalid_queries(self):
-        for query in ("debug", "since:1 debug", "debug OR port:443", 'debug port:"443'):
-            self.assertFalse(self.view.execute_search_page(query, 200, 300)["status"])
-        self.assertFalse(self.view.parse_query("debug port:443")[1])
-        self.assertTrue(self.view.parse_query("http_title:debug")[1])
-        self.assertFalse(debug_requested('http_title:"some debug text"'))
-        self.assertTrue(debug_requested("port:443 DEBUG since:1"))
-        parsed = self.view.parse_query(
-            'DEBUG http_title:"some debug text" since:1',
-            allow_since_directive=True,
-            allow_debug_directive=True,
-        )
-        self.assertEqual(parsed[0], [{"http_title": ["some debug text"]}])
-        empty = self.view.execute_search_page("debug port:999", 200, 300)
-        self.assertTrue(empty["status"])
-        self.assertEqual(empty["debug"]["counts"]["returned_ips"], 0)
-
-    def test_debug_restores_client_after_backend_failure(self):
-        def fail(*_args, **_kwargs):
-            raise RuntimeError("backend unavailable")
-
-        self.indexer.r.execute_command = fail
-        with self.assertRaisesRegex(RuntimeError, "backend unavailable"):
-            self.view.execute_search_page("debug port:443", 200, 300)
-        self.assertIs(self.indexer.r.execute_command, fail)
-        self.assertNotIn("pipeline", vars(self.indexer.r))
 
 
 if __name__ == "__main__":

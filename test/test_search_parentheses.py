@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test import test_kvrocks_search as search_fixtures
+from test import test_search_consumer
 from test.test_kvrocks_search import (
     isolated_search_view,
     make_indexer,
@@ -241,12 +241,15 @@ class ParenthesizedSearchTest(unittest.TestCase):
 
     def test_paging_export_history_scopes_and_debug_transport(self):
         # pylint: disable=too-many-locals
-        fixture = search_fixtures.SearchConsumerTest()
+        fixture = test_search_consumer.SearchConsumerTest()
         fixture.setUp()
         view, indexer = fixture.view, fixture.indexer
         for number in range(105):
             fixture.add_doc(
-                f"extra{number}", f"10.0.0.{number + 1}", 200, 250, "nginx", "443"
+                f"extra{number}",
+                f"10.0.0.{number + 1}",
+                (200, 250),
+                {"http_server": "nginx", "port": "443"},
             )
         compact = "(http_server:nginx OR http_server:apache) port:443"
         expanded = "http_server:nginx port:443 OR http_server:apache port:443"

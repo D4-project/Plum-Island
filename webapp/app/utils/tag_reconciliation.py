@@ -55,6 +55,7 @@ def code_revision():
                 "index_reconciliation.py",
                 "index_generations.py",
                 "kvrocks.py",
+                "kvrocks_document_index.py",
                 "mutils.py",
                 "ptr_index.py",
             )

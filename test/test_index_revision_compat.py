@@ -72,7 +72,11 @@ class StorageRevisionTest(unittest.TestCase):
             path: path.read_text(encoding="utf-8") for path in root.glob("*.py")
         }
         current_revision = code_revision()
-        for changed in ("result_parser.py", "index_generations.py"):
+        for changed in (
+            "result_parser.py",
+            "index_generations.py",
+            "kvrocks_document_index.py",
+        ):
             with self.subTest(changed=changed):
 
                 def edited(path, changed_file=changed, **_kwargs):

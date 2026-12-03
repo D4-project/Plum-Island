@@ -6,16 +6,13 @@ It contains all the logic to find something.
 """
 
 try:
-    from .mutils import normalized_field_values
-    from .timeutils import utcnow_iso
+    from .kvrocks_document_index import KvrocksDocumentIndex
     from .index_generations import GenerationClient, READER_SCOPE
-    from .ptr_index import merge_ptr_history, queue_ptr_history, read_latest_ptrs
+    from .ptr_index import read_latest_ptrs
 except ImportError:
-    from mutils import normalized_field_values
-    from timeutils import utcnow_iso
+    from kvrocks_document_index import KvrocksDocumentIndex
     from index_generations import GenerationClient, READER_SCOPE
-    from ptr_index import merge_ptr_history, queue_ptr_history, read_latest_ptrs
-from datetime import datetime, timezone
+    from ptr_index import read_latest_ptrs
 import ipaddress
 from itertools import chain, islice
 import logging
@@ -23,7 +20,6 @@ import re
 import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from netaddr import IPNetwork
 
 logger = logging.getLogger("flask_appbuilder")
 HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9a-z]+$")
@@ -36,10 +32,14 @@ def _scan_matching_keys(client, pattern, count, predicate):
     return filter(predicate, client.scan_iter(match=pattern, count=count))
 
 
-class KVrocksIndexer:
+def _criteria_values(values):
+    """Keep list operands ordered and treat each scalar as one operand."""
+    return values if isinstance(values, list) else [values]
+
+
+class KVrocksIndexer(KvrocksDocumentIndex):
     """Manage Kvrocks search indexes and document metadata."""
 
-    TAG_CATALOGUE_KEY = "tag_catalogue"
     # Bound extra reads and use fields with paired value sets per managed UID.
     SCOPED_SUBSTRING_FIELDS = frozenset(
         {"http_title", "http_server", "banner", "fqdn_requested"}
@@ -82,92 +82,6 @@ class KVrocksIndexer:
         """Explicit internal writers and test doubles own their keyspace."""
         self._r = client
         self._automatic_generation = False
-
-    @staticmethod
-    def now_rfc():
-        """
-        Return a timedate that kvrosk is happy with.
-        """
-        return utcnow_iso()
-
-    @staticmethod
-    def normalize_timestamp(value):
-        """
-        Convert known timestamp formats to epoch seconds.
-        """
-        if value is None:
-            return None
-
-        if isinstance(value, (int, float)):
-            timestamp = float(value)
-        else:
-            value = str(value).strip()
-            if not value:
-                return None
-
-            try:
-                timestamp = float(value)
-            except ValueError:
-                try:
-                    if value.endswith("Z"):
-                        value = f"{value[:-1]}+00:00"
-                    date_value = datetime.fromisoformat(value)
-                    if date_value.tzinfo is None:
-                        date_value = date_value.replace(tzinfo=timezone.utc)
-                    timestamp = date_value.timestamp()
-                except ValueError:
-                    return None
-
-        if timestamp > 1_000_000_000_000:
-            timestamp = timestamp / 1000
-        if timestamp < 0:
-            return None
-        return int(timestamp)
-
-    @classmethod
-    def normalize_seen_range(cls, first_seen, last_seen):
-        """
-        Normalize first_seen/last_seen as an ordered epoch-second interval.
-        """
-        first_seen = cls.normalize_timestamp(first_seen)
-        last_seen = cls.normalize_timestamp(last_seen)
-
-        if first_seen is None and last_seen is None:
-            return None, None
-        if first_seen is None:
-            first_seen = last_seen
-        if last_seen is None:
-            last_seen = first_seen
-        if first_seen > last_seen:
-            first_seen, last_seen = last_seen, first_seen
-        return first_seen, last_seen
-
-    @classmethod
-    def merged_seen_range(cls, *records):
-        """Keep both ends of the observation interval across repeated reports."""
-        bounds = [
-            stamp
-            for record in records
-            if record
-            for stamp in cls.normalize_seen_range(
-                record.get("first_seen"), record.get("last_seen")
-            )
-            if stamp is not None
-        ]
-        return (min(bounds), max(bounds)) if bounds else (None, None)
-
-    @classmethod
-    def document_ptr_history(cls, document):
-        """Use source observation time even when document dates were merged."""
-        history = document.get("_ptr_seen", {})
-        observation = document.get("_ptr_observation")
-        if not observation:
-            return history
-        names, timestamp = observation
-        seen = cls.normalize_timestamp(timestamp)
-        return merge_ptr_history(
-            history, dict.fromkeys(names, -1 if seen is None else seen)
-        )
 
     def flushdb(self):
         """
@@ -265,235 +179,6 @@ class KVrocksIndexer:
         values = [tag for tag, count in zip(candidates, pipe.execute()) if count]
         if values:
             self.r.sadd(self.TAG_CATALOGUE_KEY, *values)
-
-    def _queue_tag_catalogue(self, pipe, docs):
-        """Register distinct batch tags once, after their reverse-index writes."""
-        values = {tag.lower() for doc in docs for tag in doc.get("tag", []) if tag}
-        if values:
-            pipe.sadd(self.TAG_CATALOGUE_KEY, *sorted(values))
-
-    def add_documents_batch(self, docs, batch_size=10000, include_tags=True):
-        """
-        insert documents into the kvrocks.
-        Each doc: dict with keys:
-          uid, ip, parsed search fields
-
-        it does "batch insertions", up to 10K per insert by default
-        """
-
-        keywords = [
-            # "ip",
-            "net",
-            # "as",
-            # "as_number",
-            # "as_name",
-            # "as_description",
-            # "as_country",
-            "fqdn",
-            "fqdn_requested",
-            "host",
-            "domain",
-            "domain_requested",
-            "tld",
-            "tag",
-            # "url_path",
-            "port",
-            "port_protocol",
-            "nodata",
-            # "protocol",
-            "http_title",
-            "http_favicon_path",
-            "http_favicon_mmhash",
-            "http_favicon_md5",
-            "http_favicon_sha256",
-            # "http_filename",
-            "http_cookiename",
-            "http_etag",
-            "http_header",
-            "http_headval",
-            "http_server",
-            # "email",
-            "x509_issuer",
-            "x509_issuer_cn",
-            "x509_md5",
-            "x509_sha1",
-            "x509_sha256",
-            "x509_subject",
-            "x509_subject_cn",
-            "x509_san",
-            # "time_filter_before_after",
-            # "ssh_fingerprint",
-            # "ttl_count",
-            # "hsh"
-            "banner",
-            "service",
-            "engine",
-        ]
-        if not include_tags:
-            keywords.remove("tag")
-
-        for i in range(0, len(docs), batch_size):
-            # The reads below see the database before this pipeline. Coalesce
-            # repeated UIDs so a later write cannot erase an earlier interval.
-            by_uid = {}
-            for document in docs[i : i + batch_size]:
-                uid = document["uid"]
-                if history := self.document_ptr_history(document):
-                    document = dict(document, _ptr_seen=history)
-                if uid in by_uid:
-                    previous = by_uid[uid]
-                    first_seen, last_seen = self.merged_seen_range(previous, document)
-                    document = dict(
-                        document, first_seen=first_seen, last_seen=last_seen
-                    )
-                    if previous.get("_ptr_seen"):
-                        document["_ptr_seen"] = merge_ptr_history(
-                            previous["_ptr_seen"], document.get("_ptr_seen", {})
-                        )
-                by_uid[uid] = document
-            batch = list(by_uid.values())
-            existing_pipe = self.r.pipeline(transaction=False)
-            for doc in batch:
-                existing_pipe.hgetall(f"doc:{doc['uid']}")
-            existing_docs = existing_pipe.execute()
-
-            existing_values_pipe = self.r.pipeline(transaction=False)
-            for doc in batch:
-                uid = doc["uid"]
-                for field in keywords:
-                    existing_values_pipe.smembers(f"{field}s:{uid}")
-                if doc.get("_ptr_seen"):
-                    existing_values_pipe.hgetall(f"ptr_seen:{uid}")
-            existing_values = existing_values_pipe.execute()
-
-            pipe = self.r.pipeline(transaction=False)
-            existing_values_iter = iter(existing_values)
-            for doc, existing in zip(batch, existing_docs):
-                uid = doc["uid"]
-                ip = doc["ip"]
-
-                uid_key = f"doc:{uid}"
-                first_seen, last_seen = self.merged_seen_range(existing, doc)
-
-                # Set the "LastSeen/FirstSeen" Index
-                if first_seen is not None and last_seen is not None:
-                    pipe.zadd("last_seen_index", {uid: last_seen})
-                    pipe.zadd("first_seen_index", {uid: first_seen})
-
-                # Store hashset uid
-                doc_mapping = {"ip": ip}
-                if first_seen is not None and last_seen is not None:
-                    doc_mapping["first_seen"] = str(first_seen)
-                    doc_mapping["last_seen"] = str(last_seen)
-                # Drop evidence stored by the former NSE marker feature.
-                if "nse_marker" in existing:
-                    pipe.hdel(uid_key, "nse_marker")
-                pipe.hset(uid_key, mapping=doc_mapping)
-
-                # Index IP
-                pipe.sadd("all_ips", ip)  # Generic Spaces all IP
-                pipe.sadd("all_uids", uid)  # Generic Space all UID's
-
-                pipe.sadd(f"ip:{ip}", uid)  # Create a Set of many UID per IP
-                pipe.set(
-                    f"uid:{uid}", ip
-                )  # Create a hash of One UID that give only one IP
-
-                # Index network from 16 down to 24
-                for mask in range(16, 25):
-                    network = str(IPNetwork(f"{ip}/{mask}").network) + f"/{mask}"
-                    pipe.sadd(f"net:{network}", uid)
-                # Generic indexing for any othe keyword
-                # uid = unique identifier for the entry
-                for field in keywords:
-                    previous_values = next(existing_values_iter, set()) or set()
-                    values = doc.get(field, [])
-                    if field == "engine":
-                        values = values or []
-                        if isinstance(values, str):
-                            values = [values]
-                        values = (
-                            ["masscan"]
-                            if any(str(v).strip().lower() == "masscan" for v in values)
-                            else []
-                        )
-                    if (
-                        field in {"engine", "nodata"}
-                        and not values
-                        and not previous_values
-                    ):
-                        # Sparse fields need a tombstone only to remove old values.
-                        continue
-                    for previous_value in previous_values:
-                        if previous_value:
-                            pipe.srem(f"{field}:{previous_value}", uid)
-                    pipe.delete(f"{field}s:{uid}")
-                    for value in normalized_field_values(values):
-                        pipe.sadd(f"{field}:{value}", uid)
-                        pipe.sadd(f"{field}s:{uid}", value)
-                if doc.get("_ptr_seen"):
-                    history = merge_ptr_history(
-                        next(existing_values_iter), doc["_ptr_seen"]
-                    )
-                    queue_ptr_history(pipe, uid, ip, history)
-            if include_tags:
-                self._queue_tag_catalogue(pipe, batch)
-            pipe.execute()
-
-    def replace_field_values_batch(self, field, docs, batch_size=10000):
-        """
-        Replace one multi-value field index for existing documents.
-
-        This is used for lightweight reindex operations such as recomputing
-        tags without touching the rest of the stored Kvrocks document indexes.
-        """
-        field = str(field or "").strip()
-        if not field:
-            raise ValueError("Field name is required")
-
-        for i in range(0, len(docs), batch_size):
-            normalized_batch = []
-            for doc in docs[i : i + batch_size]:
-                uid = str(doc.get("uid") or "").strip()
-                if not uid:
-                    continue
-
-                raw_values = doc.get(field, []) or []
-                if not isinstance(raw_values, list):
-                    raw_values = [raw_values]
-
-                values = list(dict.fromkeys(normalized_field_values(raw_values)))
-
-                normalized_batch.append({"uid": uid, field: values})
-                if field == "engine":
-                    normalized_batch[-1][field] = (
-                        ["masscan"] if "masscan" in values else []
-                    )
-
-            if not normalized_batch:
-                continue
-
-            existing_pipe = self.r.pipeline(transaction=False)
-            for doc in normalized_batch:
-                existing_pipe.smembers(f"{field}s:{doc['uid']}")
-            existing_values = existing_pipe.execute()
-
-            pipe = self.r.pipeline(transaction=False)
-            for doc, previous_values in zip(normalized_batch, existing_values):
-                uid = doc["uid"]
-                if field == "engine" and not doc[field] and not previous_values:
-                    continue
-                for value in previous_values or []:
-                    if value:
-                        pipe.srem(f"{field}:{value}", uid)
-
-                pipe.delete(f"{field}s:{uid}")
-                for value in doc[field]:
-                    pipe.sadd(f"{field}:{value}", uid)
-                    pipe.sadd(f"{field}s:{uid}", value)
-            if field == "tag":
-                self._queue_tag_catalogue(pipe, normalized_batch)
-            pipe.execute()
 
     def get_uids_by_time_range(self, from_ts, to_ts):
         """
@@ -854,323 +539,157 @@ class KVrocksIndexer:
             return matches
         return candidates.difference(matches) if matches else candidates
 
+    def _address_seeds(self, criteria, scope=None):
+        """Consume IP/CIDR terms and union their memberships before filtering."""
+        if "ip" not in criteria and "net" not in criteria:
+            return None
+        candidates = set()
+        for ip in _criteria_values(criteria.pop("ip", [])):
+            candidates.update(self.r.smembers(f"ip:{ip}"))
+        for network in _criteria_values(criteria.pop("net", [])):
+            candidates.update(self._get_uids_for_net_value(network, scope))
+        return candidates
+
+    def _exact_seed(self, criteria):
+        """Consume the first nonempty exact or header-value posting in query order."""
+        for field, operands in criteria.items():
+            values = _criteria_values(operands)
+            for index, value in enumerate(values):
+                base, suffix = self._split_field_modifier(field)
+                if base == "http_headval":
+                    matches = self._get_uids_for_http_headval(value, suffix)
+                elif not suffix:
+                    logger.debug("Generate partial result by Looking at %s", base)
+                    matches = self.r.smembers(f"{base}:{value}")
+                else:
+                    continue
+                if matches:
+                    rest = values[:index] + values[index + 1 :]
+                    if rest:
+                        criteria[field] = rest
+                    else:
+                        criteria.pop(field)
+                    return set(matches)
+        return None
+
+    def _prefix_seed(self, prefix, values):
+        """Intersect repeated prefix terms without scanning the whole field."""
+        candidates = None
+        for value in _criteria_values(values):
+            candidates = self._get_uids_for_prefix(prefix, value, candidates)
+            if not candidates:
+                break
+        return candidates
+
+    def _modifier_seed(self, criteria):
+        """Seed a modifier-only query using the first non-port field if present."""
+        field = None
+        for field in criteria:
+            if not field.startswith("port."):
+                break
+        if field is None:
+            return set()
+
+        base, suffix = self._split_field_modifier(field)
+        if base == "http_headval":
+            matches = set()
+            for value in _criteria_values(criteria.pop(field)):
+                matches.update(self._get_uids_for_http_headval(value, suffix))
+            return matches
+        if suffix in ("begin", "bg") and criteria[field]:
+            return self._prefix_seed(f"{base}:", criteria.pop(field))
+
+        logger.debug("No usable criteria get uid list from Base field: %s", base)
+        matches = set()
+        for key in self.r.scan_iter(match=f"{base}:*", count=1000):
+            matches.update(self.r.smembers(key))
+        return matches
+
+    def _match_field(self, field, value, candidates):
+        """Keep the surviving candidates for one criterion and its modifier."""
+        base, suffix = self._split_field_modifier(field)
+        if base == "http_headval":
+            return candidates.intersection(
+                self._get_uids_for_http_headval(value, suffix, scoped_uids=candidates)
+            )
+        if suffix in ("begin", "bg"):
+            return self._get_uids_for_prefix(f"{base}:", value, candidates)
+        if suffix in ("like", "lk"):
+            return self._get_uids_for_substring(base, value, candidates)
+        if suffix in ("not", "nt"):
+            return set()
+        return candidates.intersection(self.r.smembers(f"{base}:{value}"))
+
+    def _match_fields(self, criteria, candidates, *, stop_on_empty=False):
+        """Intersect the remaining terms, preserving the scoped early exit."""
+        for field, values in criteria.items():
+            for value in _criteria_values(values):
+                candidates = self._match_field(field, value, candidates)
+                if stop_on_empty and not candidates:
+                    return []
+        return list(candidates)
+
+    def _match_engines(self, engines, candidates):
+        """Keep engine terms in order, including the implicit Nmap complement."""
+        for engine in _criteria_values(engines):
+            candidates = self.get_engine_uids(engine, candidates)
+        return list(candidates or ())
+
     def get_uids_by_criteria(self, criteria: dict):
-        """
-        multi-criteria search:
-        - Exact match: field:value
-        - Prefix: field.bg or .begin:value
-        - Substring: field.lk or .like:value
-        - CIDR: net:<cidr>
-        - Exact IP: ip:<value>
-
-        Lookable is http_server, http_cookies, http_title, ip, net, port
-
-
-        criteria example is
-        {'http_title.like': ['ivanti', 'portal'], 'net': ['147.67.0.0/16'],
-         'http_title.bg': ['ivanti'], 'http_cookie': ['JSESSIONID'], 'port': 80}
-
-
-        The method used is the following.
-        we get a first results, then and intersect with results of others keywords.
-
-        1)   The inital results could be ip or cidr.
-            This result is culumative, if 2 ip, or a ip or a cidr is given a "or" is done between them.
-            to get the first results.
-
-        2) If there are no ip or cidr, given.
-            Then we look for the first exact match to get the inital list to intersect.
-
-            2A) If there is no exact match.. then we get one query with modifier and we remove the modifier and do
-            a scan_iter to get the initial results
-
-        3 After that, for each remaining term, the results is intersected with the query...
-
-        Need to be improved:
-            DONOTSEARCH with port in 2B since every scan has obviously a PORT
-            1 and 2 user with sscan
-            Cache Results a couple of min ( hash query -> set + timeout).
-        """
-
+        """Find matching UIDs, using exact postings before a catalogue scan."""
+        if not criteria:
+            return []
+        remaining = dict(criteria)
         if ptr_criteria := self._ptr_criteria(criteria):
-            remaining = {
-                key: value for key, value in criteria.items() if key not in ptr_criteria
-            }
+            for key in ptr_criteria:
+                remaining.pop(key)
             scope = set(self.get_uids_by_criteria(remaining)) if remaining else None
             return self._filter_ptr_criteria(ptr_criteria, scope)
+        if "engine" in remaining:
+            engines = remaining.pop("engine")
+            scope = set(self.get_uids_by_criteria(remaining)) if remaining else None
+            return self._match_engines(engines, scope)
 
-        if "engine" in criteria:
-            remaining = {
-                key: value for key, value in criteria.items() if key != "engine"
-            }
-            candidates = (
-                set(self.get_uids_by_criteria(remaining)) if remaining else None
-            )
-            engines = criteria["engine"]
-            for engine in engines if isinstance(engines, list) else [engines]:
-                candidates = self.get_engine_uids(engine, candidates)
-            return list(candidates or [])
-
-        remaining_criteria = dict(criteria)  # dict with all the key to seach.
-
-        if not remaining_criteria:
-            return []
-
-        partial_result = None  # The Result space that will be intersected.
-
-        # 1) We manage IP first
-        if "ip" in remaining_criteria:
-            ip_vals = remaining_criteria.pop("ip")
-            if not isinstance(ip_vals, list):
-                ip_vals = [ip_vals]
-
-            uids_ip = set()
-            for ip in ip_vals:
-                uids_ip.update(
-                    self.r.smembers(f"ip:{ip}")
-                )  # Adding to the partial results all the Give IP's.
-            partial_result = uids_ip
-            # print("ip result")
-            # print(partial_result)
-
-        # 1) We manage the CIDRS
-        if "net" in remaining_criteria:
-            net_vals = remaining_criteria.pop("net")
-            if not isinstance(net_vals, list):
-                net_vals = [net_vals]
-
-            uids_net = set()
-            # For each net required, add corresponding uid it to uid_nets
-            for net_val in net_vals:
-                uids_net.update(self._get_uids_for_net_value(net_val))
-
-            if partial_result is None:
-                partial_result = uids_net
-            else:
-                partial_result |= uids_net  # union with previous results
-
-        # If the base seach is not there we create the basic set using one available exact match
-        if partial_result is None:
+        candidates = self._address_seeds(remaining)
+        if candidates is None:
             logger.debug("No IP/NET specified, get base UID")
-            found_base = False
-            for field, values in remaining_criteria.items():
-                if not isinstance(values, list):
-                    values = [values]
-                for value_index, value in enumerate(values):
-                    base_field, suffix = self._split_field_modifier(field)
-                    if base_field == "http_headval":
-                        uids = self._get_uids_for_http_headval(value, suffix)
-                        if uids:
-                            partial_result = set(uids)
-                            remaining_values = (
-                                values[:value_index] + values[value_index + 1 :]
-                            )
-                            if remaining_values:
-                                remaining_criteria[field] = remaining_values
-                            else:
-                                remaining_criteria.pop(field)
-                            found_base = True
-                            break
-                    elif suffix == "":
-                        logger.debug(
-                            "Generate partial result by Looking at %s", base_field
-                        )
-                        uids = self.r.smembers(f"{base_field}:{value}")
-                        if uids:
-                            partial_result = set(uids)
-                            remaining_values = (
-                                values[:value_index] + values[value_index + 1 :]
-                            )
-                            if remaining_values:
-                                remaining_criteria[field] = remaining_values
-                            else:
-                                remaining_criteria.pop(field)
-                            found_base = True
-                            break
-                if found_base:
-                    break
-
-                # 2A) fallback: if no base, scan first criterion remove the .modifier and do not pop
-            if partial_result is None:
-                logger.debug("No plein search, looking by any modifier")
-
-                # avoid using port as search ( as is retrieve everything.)
-                # if only port.modifier is given, it will still be used
-                field = None
-                for field, values in remaining_criteria.items():
-                    if not field.startswith("port."):
-                        break
-
-                if field is None:
-                    return []
-
-                base_field, suffix = self._split_field_modifier(field)
-                if base_field == "http_headval":
-                    values = remaining_criteria.get(field, [])
-                    if not isinstance(values, list):
-                        values = [values]
-                    partial_result = set()
-                    for value in values:
-                        partial_result.update(
-                            self._get_uids_for_http_headval(value, suffix)
-                        )
-                    if not partial_result:
-                        return []
-                    remaining_criteria.pop(field)
-                elif suffix in ("begin", "bg") and remaining_criteria[field]:
-                    # The prefix itself supplies the initial UID set.
-                    values = remaining_criteria.pop(field)
-                    for value in values if isinstance(values, list) else [values]:
-                        partial_result = self._get_uids_for_prefix(
-                            f"{base_field}:", value, partial_result
-                        )
-                        if not partial_result:
-                            return []
-                else:
-                    logger.debug(
-                        "No usable criteria get uid list from Base field: %s",
-                        base_field,
-                    )
-                    partial_result = set()
-                    for key in self.r.scan_iter(match=f"{base_field}:*", count=1000):
-                        partial_result.update(self.r.smembers(key))
-                    if not partial_result:
-                        return []
-
-        if partial_result is None:
-            return []
-
-        # 3) Finally using the rest of criterais.
-        for field, values in remaining_criteria.items():
-            if not isinstance(values, list):
-                values = [values]
-
-            for value in values:
-                base_field, suffix = self._split_field_modifier(field)
-
-                if base_field == "http_headval":
-                    partial_result = partial_result.intersection(
-                        self._get_uids_for_http_headval(
-                            value,
-                            suffix,
-                            scoped_uids=partial_result,
-                        )
-                    )
-                    continue
-
-                if suffix in ("begin", "bg"):
-                    partial_result = self._get_uids_for_prefix(
-                        f"{base_field}:", value, partial_result
-                    )
-                elif suffix in ("like", "lk"):
-                    partial_result = self._get_uids_for_substring(
-                        base_field, value, partial_result
-                    )
-                elif suffix in ("not", "nt"):
-                    partial_result = set()
-                else:
-                    # exact match
-                    uids = self.r.smembers(f"{base_field}:{value}")
-                    partial_result = partial_result.intersection(uids)
-
-        # return an list of UUIDs
-        return list(partial_result or [])
+            candidates = self._exact_seed(remaining)
+        if candidates is None:
+            logger.debug("No plein search, looking by any modifier")
+            candidates = self._modifier_seed(remaining)
+            if not candidates:
+                return []
+        return self._match_fields(remaining, candidates)
 
     def get_uids_by_criteria_scoped(self, criteria: dict, scoped_uids):
-        """
-        Return UIDs matching criteria inside an already selected UID scope.
-        """
-        partial_result = set(scoped_uids or [])
-        if not criteria or not partial_result:
+        """Return matches inside the given scope without expanding its UIDs."""
+        candidates = set(scoped_uids or [])
+        if not criteria or not candidates:
             return []
 
+        remaining = dict(criteria)
         if ptr_criteria := self._ptr_criteria(criteria):
-            remaining = {
-                key: value for key, value in criteria.items() if key not in ptr_criteria
-            }
+            for key in ptr_criteria:
+                remaining.pop(key)
             if remaining:
-                partial_result = set(
-                    self.get_uids_by_criteria_scoped(remaining, partial_result)
+                candidates = set(
+                    self.get_uids_by_criteria_scoped(remaining, candidates)
                 )
-            return self._filter_ptr_criteria(ptr_criteria, partial_result)
-
-        if "engine" in criteria:
-            remaining = {
-                key: value for key, value in criteria.items() if key != "engine"
-            }
+            return self._filter_ptr_criteria(ptr_criteria, candidates)
+        if "engine" in remaining:
+            engines = remaining.pop("engine")
             if remaining:
-                partial_result = set(
-                    self.get_uids_by_criteria_scoped(remaining, partial_result)
+                candidates = set(
+                    self.get_uids_by_criteria_scoped(remaining, candidates)
                 )
-            engines = criteria["engine"]
-            for engine in engines if isinstance(engines, list) else [engines]:
-                partial_result = self.get_engine_uids(engine, partial_result)
-            return list(partial_result)
+            return self._match_engines(engines, candidates)
 
-        remaining_criteria = dict(criteria)
-        scoped_base = set()
-
-        if "ip" in remaining_criteria:
-            ip_vals = remaining_criteria.pop("ip")
-            if not isinstance(ip_vals, list):
-                ip_vals = [ip_vals]
-            for ip in ip_vals:
-                scoped_base.update(self.r.smembers(f"ip:{ip}"))
-
-        if "net" in remaining_criteria:
-            net_vals = remaining_criteria.pop("net")
-            if not isinstance(net_vals, list):
-                net_vals = [net_vals]
-            for net_val in net_vals:
-                scoped_base.update(
-                    self._get_uids_for_net_value(net_val, partial_result)
-                )
-
-        if scoped_base:
-            partial_result = partial_result.intersection(scoped_base)
-            if not partial_result:
+        addresses = self._address_seeds(remaining, candidates)
+        if addresses is not None:
+            candidates = candidates.intersection(addresses)
+            if not candidates:
                 return []
-        elif "ip" in criteria or "net" in criteria:
-            return []
-
-        for field, values in remaining_criteria.items():
-            if not isinstance(values, list):
-                values = [values]
-
-            for value in values:
-                base_field, suffix = self._split_field_modifier(field)
-                value_uids = set()
-
-                if base_field == "http_headval":
-                    value_uids.update(
-                        self._get_uids_for_http_headval(
-                            value,
-                            suffix,
-                            scoped_uids=partial_result,
-                        )
-                    )
-                elif suffix in ("begin", "bg"):
-                    value_uids = self._get_uids_for_prefix(
-                        f"{base_field}:", value, partial_result
-                    )
-                elif suffix in ("like", "lk"):
-                    value_uids = self._get_uids_for_substring(
-                        base_field, value, partial_result
-                    )
-                elif suffix not in ("not", "nt"):
-                    value_uids.update(
-                        self.r.smembers(f"{base_field}:{value}").intersection(
-                            partial_result
-                        )
-                    )
-
-                partial_result = partial_result.intersection(value_uids)
-                if not partial_result:
-                    break
-            if not partial_result:
-                break
-
-        return list(partial_result or [])
+        return self._match_fields(remaining, candidates, stop_on_empty=True)
 
     def get_ip_info(self, ip):
         """

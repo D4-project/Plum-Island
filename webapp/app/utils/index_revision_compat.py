@@ -13,6 +13,15 @@ TRIMMED_VALUE_REVISION = (
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Separate the document writer and criterion matching without changing
+    # index writes, parser output, or published coverage.
+    (
+        "062af28e2dc324dfdd7b1928798bd20173128b689b2ac8a387e43791f375368d"
+        "82c7331d87901f117db405b5287a5fb64ea45bab6dafd54d611ba458f2b6e258"
+    ): (
+        "c7f71270c04631abe0364e6994b0dc1ab94602780f4209162d41d84d4bcedfd5b3"
+        "52305c66e21f2bf5de7fc2e10e13d3727fb32022abb9786ebb279ce550da84"
+    ),
     # Sharing the pattern scan dispatch preserves matching and stored coverage.
     (
         "65190a13e51d9ff705d0084163adc4d4ba8d2441a46279abc01fc55c5a26ce94"
