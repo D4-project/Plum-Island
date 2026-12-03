@@ -1,5 +1,6 @@
 """Total IP limits for interactive searches and their exports."""
 
+from functools import partial
 from itertools import chain, islice
 
 try:
@@ -65,7 +66,17 @@ class LimitedIPSearch:  # pylint: disable=too-few-public-methods
             for group in iter_criteria(criteria)
             for field in group
         )
-        self.planner = CandidatePlanner(indexer, criteria, diagnostics=diagnostics)
+        range_uids = (
+            indexer.get_uids_by_time_range
+            if overlap
+            else indexer.get_uids_by_last_seen_range
+        )
+        self.planner = CandidatePlanner(
+            indexer,
+            criteria,
+            diagnostics=diagnostics,
+            batch_window=partial(range_uids, *bounds),
+        )
         self.unscoped = self.planner.execute() if legacy else None
 
     def _matching_ips(self, uids):

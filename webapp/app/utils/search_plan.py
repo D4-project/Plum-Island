@@ -6,8 +6,10 @@ from itertools import chain, islice
 import time
 
 try:
+    from .index_generations import GenerationClient
     from .search_query import Expression, combine, query_expression
 except ImportError:
+    from index_generations import GenerationClient
     from search_query import Expression, combine, query_expression
 
 
@@ -131,7 +133,9 @@ def _bounded(node):
 class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
     """One execution scope, no persistent statistics or cross-request result cache."""
 
-    def __init__(self, indexer, query, scope=None, diagnostics=None):
+    def __init__(  # pylint: disable=too-many-arguments
+        self, indexer, query, scope=None, diagnostics=None, *, batch_window=None
+    ):
         self.indexer = indexer
         self.scope = None if scope is None else set(scope)
         self.diagnostics = diagnostics
@@ -144,6 +148,8 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
         self.counts = {}
         self.cache = {}
         self.batch_prefixes = None
+        self.batch_window = batch_window
+        self.hostname_matches = {}
         self.estimates = {}
         self.events = []
         self._read_counts()
@@ -214,6 +220,13 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
             # Preserve indexed-mask resolution and final IP checks.
             # pylint: disable-next=protected-access
             result = self.indexer._get_uids_for_net_value(value, network_scope)
+        elif (
+            self.batch_prefixes is not None
+            and self.batch_window is not None
+            and base == "fqdn_requested"
+            and modifier in {"lk", "like"}
+        ):
+            result = self._batch_requested_names(value, scope)
         elif (
             self.batch_prefixes is not None
             and base != "http_headval"
@@ -322,6 +335,50 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
                     uid for uid, present in zip(candidates, flags) if present
                 )
             if len(matched) == len(candidates):
+                break
+        return matched
+
+    def _batch_requested_names(self, needle, scope):
+        """Probe per-UID names. Legacy rows need at most one catalogue pass per needle."""
+        if needle not in self.hostname_matches:
+            candidates = iter(scope)
+            matched = set()
+            while batch := list(
+                islice(candidates, self.indexer.SCOPED_SUBSTRING_LIMIT)
+            ):
+                # The per-UID read verifies coverage and forward membership.
+                # pylint: disable-next=protected-access
+                hits = self.indexer._match_small_substring_scope(
+                    "fqdn_requested", needle, batch
+                )
+                if hits is None:
+                    self.hostname_matches[needle] = self._window_requested_names(needle)
+                    break
+                matched.update(hits)
+            else:
+                return matched
+        return self.hostname_matches[needle].intersection(scope)
+
+    def _window_requested_names(self, needle):
+        """Read forward-only legacy entries in batches, retaining only this window's UIDs."""
+        client = self.indexer.r
+        window = self.batch_window()
+
+        def contains(key):
+            return needle in key.partition(":")[2]
+
+        if isinstance(client, GenerationClient):
+            keys = client.scan_iter(match="fqdn_requested:*", predicate=contains)
+        else:
+            keys = filter(contains, client.scan_iter(match="fqdn_requested:*"))
+        matched = set()
+        while names := list(islice(keys, 32)):
+            pipe = client.pipeline(transaction=False)
+            for key in names:
+                pipe.smembers(key)
+            for uids in pipe.execute():
+                matched.update(window.intersection(uids))
+            if len(matched) == len(window):
                 break
         return matched
 

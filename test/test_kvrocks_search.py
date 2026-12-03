@@ -219,6 +219,9 @@ class ManagedMemoryReader(GenerationClient):
     def pipeline(self, transaction=True):
         return self.raw.pipeline(transaction=transaction)
 
+    def sscan_iter(self, name, match=None, count=100):
+        return self.raw.sscan_iter(name, count=count)
+
     def scan_iter(self, match="*", count=100, *, predicate=None):
         keys = self.raw.scan_iter(match=match, count=count)
         return filter(predicate, keys) if predicate is not None else keys
@@ -825,6 +828,37 @@ class SearchConsumerTest(unittest.TestCase):
         self.assertNotIn("tag:proto:vnc", client.direct_reads)
         self.assertNotIn("banner:rfb 003.008", client.direct_reads)
         self.assertEqual(client.scans.count(("banner:rfb 0*", None)), 1)
+
+    def test_requested_hostname_substring_avoids_repeated_catalogue_scans(self):
+        store = self.indexer.r
+        query = "tag:proto:tls AND port:443 AND fqdn_requested.lk:."
+        for i in range(400):
+            uid = f"host-{i}"
+            self.add_doc(uid, f"192.0.2.{i % 200}", 1, 1000 - i, "", "443")
+            store.sets.setdefault("tag:proto:tls", set()).add(uid)
+            store.strings[f"coverage:{uid}"] = "profile"
+            if i >= 300 or i == 195:
+                name = f"host-{i}.example"
+                store.sets[f"fqdn_requesteds:{uid}"] = {name}
+                store.sets[f"fqdn_requested:{name}"] = {uid}
+        full = self.view.execute_search_page(query, 1, 1000)["results"]
+        expected = list(full)[:15]
+        managed_reader(self.indexer)
+        for forward_only in (False, True):
+            with self.subTest(forward_only=forward_only):
+                if forward_only:
+                    del store.strings["coverage:host-0"]
+                    del store.sets["fqdn_requesteds:host-195"]
+                    del store.strings["coverage:host-195"]
+                store.scans.clear()
+                page = self.view.execute_search_page(
+                    query + " limit:15", 1, 1000, limit=15
+                )
+                self.assertEqual(list(page["results"]), expected)
+                for ip in expected:
+                    self.assertEqual(set(page["results"][ip]), set(full[ip]))
+                self.assertIsNone(page["pagination"]["next_cursor"])
+                self.assertEqual(len(store.scans), int(forward_only))
 
     def test_total_limit_is_a_search_directive(self):
         valid = 'http_title:"text limit:0" OR port:443 since:7 AND LIMIT:25'

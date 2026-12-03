@@ -134,8 +134,9 @@ its `async_search` field. Submission and polling both use `can_search` and
    {"async":true,"cursor":"<page.next_cursor>","limit":15}
    ```
 
-Each web process admits five unfinished page jobs, runs at most one at a time,
-and shares the two Discovery compute slots with synchronous calls. Search
+Each web process admits five unfinished page jobs. Two page workers share the
+two Discovery compute slots with synchronous calls. A short search can finish
+while one long search is running. The first poll is due after one second. Search
 submissions, search/count polls and `search_help` bypass those slots. The
 worker checks its 30-minute deadline, including queue time, between index
 batches and before returning the page. A backend call already in flight

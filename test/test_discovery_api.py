@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from threading import Event
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -380,6 +381,53 @@ class DiscoveryApiTest(unittest.TestCase):
             self.assertEqual(execute.call_args.args, args.args)
             self.assertEqual(execute.call_args.kwargs["seen_ips"], ["192.0.2.1"])
             self.assertEqual(execute.call_args.kwargs["limit"], 4)
+
+    def test_short_async_search_completes_while_long_search_is_running(self):
+        """A blocked page leaves the second compute slot available to another MCP call."""
+        self.authorize()
+        jobs = api.discovery_search
+        started, release = Event(), Event()
+        short = "tag:proto:tls and port:443 since:1 limit:15"
+
+        def page(query, *_args, **_kwargs):
+            if query != short:
+                started.set()
+                if not release.wait(5):
+                    raise AssertionError("Long query did not overlap short query")
+            return self.page(more=False)
+
+        with patch.object(
+            jobs, "_storage", return_value=self._job_storage()
+        ), patch.object(api, "KVrocksIndexer"), patch.object(
+            KVSearchView, "execute_search_page", side_effect=page
+        ) as execute:
+            try:
+                slow = self.post(
+                    "search", {"query": "fqdn_requested.lk:.", "async": True}
+                ).json["result"]
+                self.assertTrue(started.wait(2))
+                fast = self.post("search", {"query": short, "async": True}).json[
+                    "result"
+                ]
+                timeout = time.monotonic() + 2
+                while time.monotonic() < timeout:
+                    result = self.post("search", {"search_id": fast["search_id"]}).json[
+                        "result"
+                    ]
+                    if result["status"] == "done":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(result["status"], "done")
+                self.assertEqual(
+                    self.post("search", {"search_id": slow["search_id"]}).json[
+                        "result"
+                    ]["status"],
+                    "running",
+                )
+            finally:
+                release.set()
+                jobs.PENDING.join()
+            self.assertEqual(execute.call_count, 2)
 
     @staticmethod
     def _job_storage():

@@ -28,7 +28,7 @@ from .utils.index_generations import (
 from .utils.tagrules import normalize_tags
 from .views import IPDetailView, KVSearchView, client
 
-SLOTS = threading.BoundedSemaphore(2)
+SLOTS = threading.BoundedSemaphore(discovery_search.COMPUTE_SLOTS)
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_SEEN_IPS = 10000

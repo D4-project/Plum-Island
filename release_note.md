@@ -2,6 +2,10 @@
 
 - Discovery clients can submit a search page in the background and poll it by ID.
   Polling and query help remain available when both compute slots are busy.
+  Two asynchronous pages can use the existing compute slots concurrently.
+- Capped searches on requested hostname substrings check names on candidate
+  observations. Older index entries need at most one catalogue pass per
+  substring within the page.
 
 - Add a permission-protected Discovery `count` operation for distinct IPs and
   matching observations. Large counts run in the background and can be polled by ID.

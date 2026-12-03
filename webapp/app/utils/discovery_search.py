@@ -19,9 +19,10 @@ from app.utils.kvrocks import KVrocksIndexer
 logger = logging.getLogger(__name__)
 # Per web process. A worker also takes one of Discovery's existing compute slots.
 MAX_JOBS = 5
+COMPUTE_SLOTS = 2
 PENDING = Queue(maxsize=MAX_JOBS)
 WORKER_LOCK = Lock()
-WORKER = None
+WORKERS = []
 ADMISSION = BoundedSemaphore(MAX_JOBS)
 DEADLINE_SECONDS = 1800
 RESULT_TTL = 3600
@@ -92,15 +93,16 @@ def submit(app, state, slots, execute, *, max_bytes):
     except BaseException:
         ADMISSION.release()
         raise
-    return queued
+    return {**queued, "retry_after_seconds": 1}
 
 
 def _enqueue(*args):
-    global WORKER  # pylint: disable=global-statement
     with WORKER_LOCK:
-        if WORKER is None or not WORKER.is_alive():
-            WORKER = Thread(target=_consume, name="discovery-search", daemon=True)
-            WORKER.start()
+        WORKERS[:] = [worker for worker in WORKERS if worker.is_alive()]
+        if len(WORKERS) < COMPUTE_SLOTS:
+            worker = Thread(target=_consume, name="discovery-search", daemon=True)
+            worker.start()
+            WORKERS.append(worker)
         PENDING.put_nowait(args)
 
 
@@ -179,7 +181,7 @@ class PageJob:
             if not acquired:
                 raise SearchDeadline
             self.check_time()
-            self.state["status"] = "running"
+            self.state.update(status="running", retry_after_seconds=RETRY_SECONDS)
             self.save(DEADLINE_SECONDS + RESULT_TTL)
             with app.app_context():
                 page = execute(self.checkpoint)

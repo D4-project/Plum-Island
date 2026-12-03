@@ -34,7 +34,9 @@ class KVrocksIndexer:
 
     TAG_CATALOGUE_KEY = "tag_catalogue"
     # Bound extra reads and use fields with paired value sets per managed UID.
-    SCOPED_SUBSTRING_FIELDS = frozenset({"http_title", "http_server", "banner"})
+    SCOPED_SUBSTRING_FIELDS = frozenset(
+        {"http_title", "http_server", "banner", "fqdn_requested"}
+    )
     SCOPED_SUBSTRING_LIMIT = 128
     PTR_FIELDS = frozenset({"ptr", "lastptr"})
     PTR_BATCH_SIZE = 256
