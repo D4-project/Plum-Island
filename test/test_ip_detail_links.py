@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from ip_links import port_web_scheme
 from jinja2 import ChoiceLoader, DictLoader, Environment, FileSystemLoader
-from scanner_reports import display_scripts
+from scanner_reports import display_scripts, report_engine
 from tagrules import normalize_tags
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +156,7 @@ class IpDetailLinksTest(unittest.TestCase):
             "read_scan_ports": read_scan_ports,
             "url_for": lambda *_args, **_kwargs: "/observation",
             "port_web_scheme": port_web_scheme,
+            "report_engine": report_engine,
             "logger": logging.getLogger(__name__),
         }
         module = ast.fix_missing_locations(ast.Module(body=[view], type_ignores=[]))
@@ -182,9 +183,28 @@ class IpDetailLinksTest(unittest.TestCase):
         context = instance.detail("8.8.8.8")
         observation = context["port_cards"][0]["observations"][0]
         self.assertEqual(observation["reason_ttl"], 52)
+        self.assertEqual(observation["engine"], "nmap")
         self.assertEqual(observation["tags"], ["proto:tls", "vendor:nginx"])
         self.assertEqual(observation["details_url"], "/observation")
         self.assertEqual(fetched, [])
+
+        indexer.r.sets["engine:masscan"] = {"old"}
+        context = instance.detail("8.8.8.8")
+        self.assertEqual(
+            context["port_cards"][0]["observations"][0]["engine"], "masscan"
+        )
+        self.assertEqual(fetched, [])
+
+    def test_engine_from_source_when_summary_is_missing(self):
+        """Legacy reports default to Nmap; explicit source metadata wins."""
+        instance, _indexer, documents, _namespace, _fetched = self._detail_fixture()
+        for marker, expected in ((None, "nmap"), ("masscan", "masscan")):
+            with self.subTest(marker=marker):
+                documents["old"]["body"]["engine"] = marker
+                context = instance.detail("8.8.8.8")
+                for card in context["port_cards"]:
+                    for observation in card["observations"]:
+                        self.assertEqual(observation["engine"], expected)
 
     def test_detail_keeps_tag_and_tls_decisions_per_observation(self):
         """Only selected reports are loaded; per-observation tags remain intact."""

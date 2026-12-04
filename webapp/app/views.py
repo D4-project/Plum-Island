@@ -96,7 +96,7 @@ from .utils.index_reconciliation import reconciliation_status
 from .utils.index_retry import transient_error
 from .utils.ip_links import port_web_scheme
 from .utils.cipher_audit import cipher_audit_display
-from .utils.scanner_reports import display_scripts
+from .utils.scanner_reports import display_scripts, report_engine
 from .utils.ptr_index import read_latest_ptrs, read_ptr_history
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
 from .utils.search_debug import profile_search_page
@@ -3359,6 +3359,7 @@ class IPDetailView(BaseView):
             for uid in batch:
                 pipe.smembers(f"tags:{uid}")
             tags_by_uid.update(zip(batch, pipe.execute()))
+        masscan_uids = indexer.get_engine_uids("masscan", scoped_uids=summaries)
         for uid in sorted_uids:
             summary = summaries.get(uid)
             uid_timestamps = ip_timestamps.get(uid, {})
@@ -3475,6 +3476,11 @@ class IPDetailView(BaseView):
                         "scan_start": scan_start,
                         "scan_end": scan_end,
                         "reason_ttl": reason_ttl,
+                        "engine": (
+                            ("masscan" if uid in masscan_uids else "nmap")
+                            if summary is not None
+                            else report_engine(document)
+                        ),
                         "ptr_records": ptr_records,
                         "resolved_hosts": resolved_hosts,
                         "user_hostnames": sorted(set(user_hostnames), key=str.lower),

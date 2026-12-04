@@ -215,6 +215,7 @@
                         <span>First seen <strong>{{ observation.first_seen or "N/A" }}</strong></span>
                         <span>Last seen <strong>{{ observation.last_seen or "N/A" }}</strong></span>
                         <span>TTL <strong class="{% if observation.reason_ttl is not none and observation.reason_ttl|string == '0' %}ip-ttl-zero{% endif %}">{{ observation.reason_ttl if observation.reason_ttl is not none else "N/A" }}</strong></span>
+                        <span>Engine <strong>{{ observation.engine }}</strong></span>
                         <button type="button" class="btn btn-default btn-xs ip-raw-report-toggle" data-indexed-report-toggle data-uid="{{ observation.uid }}" data-target="ip-raw-{{ port_idx }}-{{ loop.index0 }}" aria-controls="ip-raw-{{ port_idx }}-{{ loop.index0 }}" aria-expanded="false" title="Show raw scan report">RAW</button>
                     </div>
                     {% if observation.tags %}
