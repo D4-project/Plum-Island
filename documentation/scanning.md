@@ -17,6 +17,15 @@ Agents visible to the server are listed in:
 
 - `Status -> Bot Status`
 
+Open a bot's detail page for **Tool versions**: the executable paths and version
+strings for Nmap, Masscan and OpenSSL reported at startup. This inventory is
+optional; older agents continue to work. Restart an updated agent after changing
+its binaries to refresh the inventory. A reported version alone does not prove
+that subprocesses are executable inside a confined scanner environment.
+
+Existing SQLite installations need migration 40 before using this controller;
+see [agent tool versions](migration-v0.2610.0-to-main.md#agent-tool-versions).
+
 ## Agent API keys
 
 Before starting an agent, create an API key for it in the Plum Island web UI:
@@ -166,9 +175,9 @@ ID. Their queued and active jobs, target state, and progress remain unchanged.
 ## Search export ordering
 
 Finished scan results are always exported to Meilisearch before Kvrocks. The
-scheduler submits at most one 2,500-document Meilisearch batch, stores its task
-UID and per-job document position in SQLite, then immediately yields so scan job
-generation cannot be delayed by Meilisearch indexing.
+scheduler reserves per-report ranges in SQLite before submitting a Meilisearch
+batch of up to 2,500 documents, then records its task UID. It checks completion
+on later ticks rather than waiting synchronously for indexing.
 
 Scan orchestration and search-backend maintenance use independent scheduled
 jobs. A slow export or report tick therefore cannot consume the
@@ -185,8 +194,16 @@ UID once without resubmitting the batch. Only `succeeded` permits the matching
 Kvrocks documents to be written. A multi-batch job is written to Kvrocks only
 after every Meilisearch batch for that job has succeeded.
 
-A failed or canceled Meilisearch task clears the saved submission position. The
-job remains unexported and is safely upserted again on a later scheduler tick.
+Once a batch succeeds, the exporter can submit one successor before integrating
+the confirmed reports into Kvrocks. Meilisearch indexing and Kvrocks integration
+can therefore overlap. The successor's results remain unavailable in Kvrocks
+until its own Meilisearch task succeeds.
+
+A failed or canceled Meilisearch task leaves the job unexported. New-format
+reservations retain their exact range for a later retry; older submissions
+without a recorded start offset reset their export state. A lost acknowledgement
+can replay identical document upserts. Migration 38 supplies the
+`jobs.meili_submission_start` checkpoint column.
 Individual Meilisearch HTTP requests are bounded by
 `MEILI_HTTP_TIMEOUT_SECONDS`, and Kvrocks socket operations by
 `KVROCKS_SOCKET_TIMEOUT_SECONDS`; both default to 10 seconds.
@@ -216,6 +233,57 @@ When an agent fetches a job:
 - agents that support the field may use duplicate options to override their defaults
 - NSE files are synchronized to the agent by filename and SHA-256 hash
 - the file body is transferred only when the agent cache does not already have the expected hash
+
+## Filtered scan profiles
+
+Use **Search query (draft)** on a profile to derive targets and open TCP ports
+from historical observations. The default window is 30 days; `since:N` supports
+up to 90 days. Only observations associated with configured targets qualify.
+PTR names and TLS certificate names are not substituted for requested hostnames.
+Saving an enabled profile validates that at least one usable candidate exists;
+disabled drafts still undergo syntax validation.
+
+```text
+tag:proto:tls port:443 since:30 target:fqdn limit:100
+nodata since:30 target:ipv4 limit:100
+```
+
+`target:fqdn` keeps requested hostnames; `target:ip` keeps literal addresses;
+`target:ipv4` and `target:ipv6` keep one literal address family. Omit it to keep
+both kinds. `limit:N` applies after type filtering, choosing distinct identities
+from newest matching observations first. Once selected, an identity keeps all
+matching ports in the window. Two hostnames sharing one address count twice;
+one Masscan hostname dispatched in both families counts once.
+
+Place `target:` and `limit:` once each outside parentheses. They apply to the
+whole query. In Search Scans, `limit:` counts IP rows and `target:` is unsupported.
+
+Preparation stores durable work in Kvrocks and groups candidates by their exact
+port set. NSE scripts and additional Nmap parameters still come from the profile
+and are saved in the dispatched job. Masscan jobs are separated by address
+family. Disabling the profile's `scan_enabled` setting (stored as
+`filter_enabled` in SQL) suspends preparation and dispatch.
+
+Current Island does not generate pinned `IP|FQDN` jobs. The paired-target work
+in Plum-Agent and `cipher-audit.nse` requires a compatible Island job producer
+and dispatch gating before it can be used through scan profiles. `target:fqdn`
+continues to send normal hostname targets; it does not pin their historical IP.
+
+## Cipher audit results
+
+IP observation details recognize `cipher-audit`, plus legacy `cypher-audit` and
+`cypher-list` script IDs. The summary uses the normal NSE output font and shows
+`Post-Quantum Cryptography`, `tls_supported` and `sni_requested` when present.
+Diagnostics appear under a collapsed **Details** control. Structured fields
+take precedence; archived text-only results remain readable.
+
+For post-quantum confirmation, the agent needs an OpenSSL CLI supporting the
+selected group and permission to execute it and `timeout` from inside Nmap's
+runtime environment. Check with the actual service account. Snap confinement
+can deny execution even when the binary exists and runs from a normal shell.
+`Unknown` is not a negative result: inspect diagnostics before concluding that
+the service lacks support. See the
+[Agent requirements](https://github.com/D4-project/Plum-Agent#post-quantum-tls-scans).
 
 ## NSE output in tag rules
 

@@ -109,6 +109,11 @@ field.modifier:value
 
 Terms inside one group are combined with `AND` by default. Explicit `OR` can be used between groups.
 
+Operators are case-insensitive. Use a single operator between predicates:
+`tag:proto:tls AND and since:30` is invalid because it contains two consecutive
+AND operators. Write `tag:proto:tls since:30` instead. Prefix and substring
+matching use `.bg` and `.lk`; Plum has no wildcard query syntax.
+
 The query input suggests supported field names while typing: `po` offers
 `port:`, `http_` offers HTTP fields and `x509_` offers certificate fields.
 For a complete field such as `http_server`, the menu also offers
@@ -295,6 +300,8 @@ use `(fqdn_requested:a.example OR fqdn_requested:b.example) AND port:443`.
 The profile editor and API also accept `port 443`. A target qualifies when a
 matching observation records that TCP port as open inside the profile's time window.
 
+### Target selection in filtered scan profiles
+
 Filtered scan profiles accept a `target:` modifier for the configured targets
 selected from matching observations:
 
@@ -309,6 +316,16 @@ hostname keeps all matching ports in the time window. Two hostnames sharing an
 IP count separately. A hostname assigned to both Masscan address families
 counts once. Place each modifier once, at the top level of the query. In Search
 Scans, `limit:N` counts distinct result IPs.
+
+`target:` is exclusive to filtered scan profiles; Search Scans rejects it as
+an unsupported keyword. It selects the output target identity, not a DNS
+record or an observation field. `target:ipv6` therefore excludes FQDN targets,
+even if they resolve to IPv6. PTR and certificate names do not become requested
+FQDN targets. A search result must still match a configured target and an open
+TCP port to become a scan candidate; a nonempty search can produce no candidates.
+
+See [filtered scan profiles](scanning.md#filtered-scan-profiles) for execution
+parameters and examples.
 
 ### Field reference
 

@@ -7,6 +7,10 @@
 
 <p align="center"><strong>Plum Island - 20 Years Hack.lu Release - v0.2610.0</strong><br /><em>Released on 2026-10-14</em></p>
 
+This README describes current `main`, including unreleased changes after
+v0.2610.0. For an existing installation, follow the
+[upgrade guide](documentation/migration-v0.2610.0-to-main.md) before restarting.
+
 ## Description
 
 Plum Island is an orchestrator for proactive surface-exposure discovery.
@@ -21,6 +25,8 @@ The project is designed for repeated monitoring rather than one-shot scans: targ
 - Distributed scan orchestration with agents and server-side job queues.
 - Nmap and Masscan scan profiles, with server-side dispatch by agent capability.
 - Target and scan profile management.
+- Historical search filters for scan profiles, with target-type selection and
+  a limit on distinct targets.
 - Per-profile scan tracking for each target.
 - Indexed search over IPs, networks, ports, DNS names, HTTP metadata, favicons, TLS certificates, banners, and computed tags.
 - Structured query syntax with exact, prefix, substring, `AND`, `OR`, single-level parentheses, and date-range filtering.
@@ -40,6 +46,12 @@ structured query, including results beyond the search cursor's 10,000-IP budget.
 In Search Scans, `limit:N` stops after N distinct IPs across all pages.
 For example, `banner.bg:"RFB 0" limit:25` shows up to 25 matching IPs.
 
+Filtered scan profiles additionally accept `target:fqdn`, `target:ip`,
+`target:ipv4` and `target:ipv6`. Their `limit:N` counts distinct scan targets
+after type filtering. For example,
+`tag:proto:tls port:443 since:30 target:fqdn limit:100` selects up to 100
+configured hostnames for a new scan. `target:` is not supported in Search Scans.
+
 The search index supports fields such as:
 
 - `ip`, `net`, `port`
@@ -50,10 +62,10 @@ The search index supports fields such as:
 - `http_favicon_path`, `http_favicon_mmhash`, `http_favicon_md5`, `http_favicon_sha256`
 - `banner`
 - `service`, `engine`
+- `tag`
 - `x509_issuer`, `x509_issuer_cn`, `x509_subject`, `x509_subject_cn`, `x509_san`, `x509_md5`, `x509_sha1`, `x509_sha256`
 
 `fqdn`, `host`, and `domain` include normalized hostnames found in TLS certificate DNS SAN and subject CN data. Rebuild or reimport the Kvrocks index to apply parser improvements to existing scans.
-- `tag`
 
 `engine:masscan` selects explicitly marked Masscan reports. `engine:nmap`
 selects all other candidate reports, including existing unmarked scans. Only
@@ -156,7 +168,8 @@ Python package dependencies are listed in [requirements.txt](requirements.txt):
 - `pyfaup-rs>=0.4.9`
 - `pybgpranking2>=2.0.2`
 - `pyipasnhistory>=0.1`
-- `nmap2json`
+- `nmap2json>=2611.5`
+- `ptrclassify>=0.3.0,<0.4`
 
 ## Quick setup
 
@@ -177,5 +190,7 @@ The setup script creates a local Python virtual environment, installs `requireme
 To refresh an existing clone, run `./updisland.sh` from the Plum-Island root.
 It updates Plum-Island and the Plum-Antibodies tag rules, applies pending SQLite
 migrations to the configured database, then synchronizes security roles.
+It does not install changed Python dependencies. Stop the controller for the
+upgrade and follow the [installation update procedure](documentation/installation.md#updating-an-existing-installation).
 
 See [Installation documentation](documentation/installation.md) for Meilisearch, Kvrocks, Passive DNS, Docker, and runtime configuration details.

@@ -1126,6 +1126,8 @@ body .plum-scan-search .search-ip-ptr-hostname { color: #000; }
 
   .target-result-title-row .search-ip-tags {
     display: inline-flex;
+    flex: 1 1 0;
+    min-width: 0;
     flex-wrap: wrap;
     gap: 0.25rem;
   }

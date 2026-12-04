@@ -301,11 +301,15 @@ installed cannot be resumed precisely. See [import tools](tools.md#index_meilipy
 
 ## Rollback
 
-The catalogue is additive; older code ignores its key. No SQL schema or scan-data
-rollback is required for this upgrade. Restore the previous code/dependencies
-through the normal deployment procedure. Before returning to an older query
+The tag catalogue is additive; older code ignores its key. That catalogue alone
+does not require SQL or scan-data rollback. The complete upgrade also changes
+the SQL schema and export checkpoints: follow the feature-specific migration
+and drain requirements below before reverting controller code. Restore previous
+code/dependencies through the normal deployment procedure. Before returning to an older query
 parser, rewrite any newly grouped stored report/rule queries into its supported
-flat syntax. Stop/remove Virion registration and revoke its dedicated Discovery
+flat syntax. Remove unsupported `target:`/`limit:` modifiers from filtered scan
+profiles before returning to code that predates those options. Stop/remove
+Virion registration and revoke its dedicated Discovery
 permissions if rolling back the controller API.
 
 

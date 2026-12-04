@@ -26,9 +26,19 @@ cd Plum-Island
 The tag rules are provided by the `Plum-Antibodies` submodule. `setup.sh`
 synchronizes and initializes it automatically.
 
-To refresh an existing clone, run this from the Plum-Island root:
+### Updating an existing installation
+
+Stop the controller and scheduler before applying schema changes. From the
+Plum-Island root, fetch the code and install its dependencies before running
+the updater:
 
 ```bash
+git pull --ff-only origin main
+git submodule sync --recursive
+git submodule update --init --recursive
+git submodule update --init --remote webapp/tags
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
 ./updisland.sh
 ```
 
@@ -39,10 +49,19 @@ The updater prints the path of its private SQLite backup before applying changes
 A repeat run reports the current migration number. If a migration fails, the
 pending changes roll back and role synchronization stops.
 
+`updisland.sh` does not run pip. Restart only after dependency installation,
+migrations and role synchronization succeed. Current main includes migrations
+through 40. Errors such as `no such column: jobs.meili_submission_start` mean
+the running code expects a migration missing from the configured database;
+check that the updater and application use the same configuration. MySQL
+schema changes must be applied separately as described in the migration guide.
+
 Preserve local changes and keep the existing virtualenv available. See the
 [versioned upgrade guides](migration.md) for older releases, dependency changes
 and search-index backfills. Reproducible deployments use the selected release
 and its pinned submodules.
+
+### Initial configuration
 
 On a fresh install, `setup.sh` (not `updisland.sh`) asks for backend settings:
 

@@ -12,7 +12,9 @@ Plum Island does not schedule scans at fixed times. It schedules the time betwee
 
 The internal scheduler runs periodically and feeds the job queue for agents to consume. The default scheduler interval is 10 minutes. The scheduler does not fill the queue with all jobs at once; it keeps the queue sufficiently filled for agent consumption without overloading the system. After adding a target or scan profile, you may not see jobs immediately.
 
-If you need more aggressive timing for a lab or demo, update `SCHEDULER_DELAY` in `webapp/config.py`. For daily or weekly scans, this is usually unnecessary. This behavior allows Plum Island to manage more than 10 million scan jobs while keeping resource usage low.
+For a lab or demo, adjust `SCHEDULER_DELAY` through the
+[Plum Settings](plum-settings.md) configuration workflow. Queue generation is
+bounded per tick; lowering the interval does not remove backend bottlenecks.
 
 ## Prerequisites
 
@@ -28,12 +30,10 @@ If you need more aggressive timing for a lab or demo, update `SCHEDULER_DELAY` i
 
 ## Update an existing installation
 
-The initial installation uses `setup.sh`. For an existing clone, refresh Plum
-Island and its Plum-Antibodies tag rules from the repository root with:
-
-```bash
-./updisland.sh
-```
+The initial installation uses `setup.sh`. For an existing clone, stop the
+controller and follow the [update procedure](installation.md#updating-an-existing-installation).
+It installs current dependencies before invoking `./updisland.sh`;
+the updater itself does not install Python packages.
 
 This updates the application repository and fetches the latest Plum-Antibodies
 YAML tag rules into `webapp/tags/`, even when they are newer than the submodule
@@ -79,7 +79,7 @@ Install and start a [Plum Pathogen Agent](https://github.com/D4-project/Plum-Age
 Follow the setup instructions in the Plum Agent repository, then run:
 
 ```bash
-python agent.py
+python src/agent.py
 ```
 
 Set the Island URL and your key in the agent configuration as documented in its README.
@@ -108,6 +108,9 @@ docker compose up -d
 ```
 
 Once the agent is running it appears in `Status > Bot Status`.
+Its detail page shows executable paths and versions reported by recent agents.
+Older agents remain supported without this inventory. Restart an updated agent
+after changing its tools to refresh the displayed information.
 
 ## Step 4 — View results
 
