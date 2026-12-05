@@ -577,11 +577,7 @@
 </div>
 
 {% if port_cards %}
-<div class="ip-period-toolbar">
-    <output data-period-label aria-label="Selected observation period"></output>
-    <span class="ip-masscan-key">Masscan</span>
-    <button type="button" class="btn btn-default btn-xs" data-period-restore hidden>Return to period</button>
-</div>
+{% include "ip_observation_period_toolbar.html" %}
 {% endif %}
 {% for port_card in port_cards %}
 {% set port_idx = loop.index0 %}

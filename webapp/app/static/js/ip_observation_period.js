@@ -40,6 +40,10 @@
             button.textContent = 'Retry missing observation details';
             button.addEventListener('click', retry);
             target.appendChild(button);
+        } else if (!blocks.size && items.length) {
+            // All selected reports are empty. Show the single-report message once.
+            const empty = items[0].pane.querySelector('[data-observation-detail-fragment]');
+            target.appendChild(empty.cloneNode(true));
         }
     }
 
@@ -47,7 +51,6 @@
         const group = doc.getElementById('ip-scan-group');
         const saved = savedSelections.get(group);
         const label = doc.querySelector('[data-period-label]');
-        const restore = doc.querySelector('[data-period-restore]');
         const summaryTags = doc.querySelector('#ip-scan-summary .ip-detail-tags');
         const listeners = new AbortController();
         const listenerOptions = {signal: listeners.signal};
@@ -104,7 +107,6 @@
             const fmt = root.PlumPortTimeline.formatDate;
             if (single) label.textContent = 'Single scan · ' + fmt(single.range?.end) + ' UTC';
             else label.textContent = initialStart === null ? '' : fmt(period.start) + ' – ' + fmt(period.end) + ' UTC';
-            restore.hidden = !single || initialStart === null;
         }
 
         function renderSummary(entry, items, badges) {
@@ -183,11 +185,9 @@
         function restorePeriod(track) {
             if (!single) return;
             activeTrack = track;
-            if (!track) group?.style.removeProperty('padding-bottom');
             single = null;
             apply();
         }
-        restore?.addEventListener('click', () => restorePeriod(null), listenerOptions);
 
         function paint(entry, svg, domain, width, height, node) {
             if (initialStart === null || width <= 28) return;
@@ -196,6 +196,11 @@
             const project = t => 14 + (Math.max(domain.min, Math.min(domain.max, t)) - domain.min) * scale;
             const band = node('rect', {height, y: 0, class: 'ip-period-band', 'pointer-events': 'none'});
             band.addEventListener('click', () => restorePeriod(entry.host));
+            band.addEventListener('keydown', event => {
+                if (!single || !['Enter', ' '].includes(event.key)) return;
+                event.preventDefault();
+                restorePeriod(entry.host);
+            });
             svg.appendChild(band);
             const handles = {};
             for (const edge of ['start', 'end']) {
@@ -245,8 +250,19 @@
             }
             function update() {
                 const left = project(period.start), right = project(period.end);
-                band.setAttribute('x', left);
-                band.setAttribute('width', Math.max(0, right - left));
+                // A collapsed period still needs a clickable band in single-scan mode.
+                const bandWidth = Math.max(single ? 8 : 0, right - left);
+                band.setAttribute('x', (left + right - bandWidth) / 2);
+                band.setAttribute('width', bandWidth);
+                if (single) {
+                    band.setAttribute('role', 'button');
+                    band.setAttribute('tabindex', '0');
+                    band.setAttribute('aria-label', 'Restore selected period');
+                } else {
+                    band.removeAttribute('role');
+                    band.removeAttribute('tabindex');
+                    band.removeAttribute('aria-label');
+                }
                 band.classList.toggle('ip-period-inactive', Boolean(single));
                 for (const [edge, handle] of Object.entries(handles)) {
                     const value = period[edge];

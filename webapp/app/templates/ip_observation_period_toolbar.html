@@ -1,0 +1,11 @@
+<div class="ip-period-toolbar">
+    <output data-period-label aria-label="Selected observation period"></output>
+    {% for engine in ('Nmap', 'Masscan') %}
+    <span class="ip-engine-key" data-engine="{{ engine|lower }}">
+        <svg width="22" height="4" aria-hidden="true" focusable="false">
+            <line x2="100%" y1="2" y2="2" class="ip-timeline-range" data-engine="{{ engine|lower }}"></line>
+        </svg>
+        {{ engine }}
+    </span>
+    {% endfor %}
+</div>

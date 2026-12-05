@@ -583,9 +583,9 @@ source dates, all tags seen in the period, and the most recent TTL. Engine shows
 `multiple` when both scanners contributed. Ports without selected reports keep
 their timelines and have an empty detail area.
 Click a point, or focus it and press Enter/Space, to isolate its report. The band
-turns grey. Click inside the grey band or choose **Return to period** to restore
-the previous window. Revisiting a
-cached hostname group restores its selection.
+turns grey. Click the grey band, or focus it and press Enter or Space, to restore
+the previous window. The legend shows the line color of each scanner visible on
+the timeline. Revisiting a cached hostname group restores its selection.
 Points enlarge on hover/focus; the hover tooltip shows only the exact UTC
 `last_seen` date. Timeline tooltips use `YYYY-MM-DD HH:mm:ss` in UTC, without
 milliseconds. Results without usable
