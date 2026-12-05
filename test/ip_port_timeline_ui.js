@@ -67,6 +67,7 @@ const doc = {
     createElementNS: (_ns, tag) => new Element(tag),
     createElement: tag => new Element(tag),
 };
+first.tabs[0].setAttribute('data-engine', 'masscan');
 const controller = timeline.mount(doc);
 const points = entry => entry.host.children[0].children.filter(x => x.getAttribute('class') === 'ip-timeline-point');
 assert.equal(points(first).length, 3);
@@ -76,6 +77,13 @@ const startMarks = first.host.children[0].children.filter(element =>
     element.tag === 'line' && element.getAttribute('pointer-events') === 'stroke'
     && element.getAttribute('class') === 'ip-timeline-range');
 assert.equal(startMarks.length, 3);
+assert.equal(startMarks[0].getAttribute('data-engine'), 'masscan'); // first-seen tick
+const masscanRange = first.host.children[0].children.find(element =>
+    element.getAttribute('class') === 'ip-timeline-range' && element.getAttribute('pointer-events') === null);
+assert.equal(masscanRange.getAttribute('data-engine'), 'masscan'); // observation interval
+assert.equal(points(first)[0].getAttribute('data-engine'), 'masscan');
+assert.match(points(first)[0].getAttribute('aria-label'), /masscan/i);
+assert.equal(points(first)[1].getAttribute('data-engine'), null);
 assert.equal(startMarks[0].getAttribute('x1'), '14');
 assert.equal(startMarks[0].getAttribute('x2'), '14');
 assert.equal(startMarks[0].getAttribute('y2'), '44');

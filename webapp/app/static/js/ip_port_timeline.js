@@ -62,7 +62,7 @@
         const cards = entries || Array.from(doc.querySelectorAll('.ip-port-card')).map(card => ({
             card, host: card.querySelector('.ip-port-timeline'),
             items: Array.from(card.querySelectorAll('.ip-port-tabs > li')).map(tab => ({
-                tab, link: tab.querySelector('a'),
+                tab, link: tab.querySelector('a'), engine: tab.getAttribute('data-engine'),
                 range: interval(tab.getAttribute('data-first-seen'), tab.getAttribute('data-last-seen')),
             })),
         })).filter(entry => entry.host);
@@ -80,6 +80,7 @@
         function sync() {
             controls.forEach((tab, control) => control.setAttribute('aria-pressed', String(tab.classList.contains('active'))));
         }
+        const period = options.period && root.PlumObservationPeriod.mount(doc, cards, options.updatePortSiteLink, sync);
         function render(entry) {
             const {card, host, items} = entry;
             if (card.style.display === 'none') return;
@@ -98,6 +99,7 @@
             const height = (options.compact ? 36 : 58) + maxLane * rowHeight;
             if (domain) {
                 const svg = node('svg', {width: '100%', height, role: 'group', 'aria-label': 'Observation periods (UTC); not continuous availability'});
+                period && period.paint(entry, svg, domain, width, height, node);
                 const count = domain.min === domain.max ? 1 : Math.max(2, Math.min(6, Math.floor(width / 140)));
                 for (let i = 0; !options.compact && i < count; i += 1) {
                     const fraction = count === 1 ? 0.5 : i / (count - 1);
@@ -130,17 +132,19 @@
                 }
                 positions.forEach(({item, start, end, lane}) => {
                     const y = baseY + lane * rowHeight;
+                    const engineAttrs = item.engine ? {'data-engine': item.engine} : {};
+                    const engineLabel = item.engine ? item.engine + ' · ' : '';
                     const dateLabel = attribute => formatDate(item.tab.getAttribute(attribute));
-                    const label = `First seen: ${dateLabel('data-first-seen')} | Last seen: ${dateLabel('data-last-seen')}`;
+                    const label = `${engineLabel}First seen: ${dateLabel('data-first-seen')} | Last seen: ${dateLabel('data-last-seen')}`;
                     if (start !== end && timestamp(item.tab.getAttribute('data-first-seen')) !== null) {
                         const mark = node('line', {x1: start, x2: start, y1: y - 6, y2: y + 6,
-                            class: 'ip-timeline-range', 'pointer-events': 'stroke'});
+                            class: 'ip-timeline-range', ...engineAttrs, 'pointer-events': 'stroke'});
                         mark.appendChild(node('title', {}, dateLabel('data-first-seen')));
                         startMarks.push(mark);
                         const hit = node('line', {x1: start, x2: start, y1: y - 7, y2: y + 7,
                             stroke: 'transparent', 'stroke-width': 10, 'pointer-events': 'stroke',
                             class: 'ip-timeline-start-hit', tabindex: 0, role: 'button',
-                            'aria-label': `First seen: ${dateLabel('data-first-seen')}`});
+                            'aria-label': `${engineLabel}First seen: ${dateLabel('data-first-seen')}`});
                         bindTooltip(hit, dateLabel('data-first-seen'), start);
                         hit.addEventListener('click', () => { item.link.click(); sync(); });
                         hit.addEventListener('keydown', event => {
@@ -150,8 +154,8 @@
                         });
                         startMarks.push(hit);
                     }
-                    if (start !== end) svg.appendChild(node('line', {x1: start, x2: end, y1: y, y2: y, class: 'ip-timeline-range'}));
-                    const point = node('g', {class: 'ip-timeline-point', role: 'button', tabindex: 0,
+                    if (start !== end) svg.appendChild(node('line', {x1: start, x2: end, y1: y, y2: y, class: 'ip-timeline-range', ...engineAttrs}));
+                    const point = node('g', {class: 'ip-timeline-point', ...engineAttrs, role: 'button', tabindex: 0,
                         'aria-label': label, 'aria-controls': item.link.getAttribute('aria-controls')});
                     point.appendChild(node('title', {}, dateLabel('data-last-seen')));
                     point.appendChild(node('circle', {cx: end, cy: y, r: 13, fill: 'transparent', class: 'ip-timeline-hit'}));
@@ -218,6 +222,9 @@
             const visibleItems = cards.filter(entry => entry.card.style.display !== 'none')
                 .flatMap(entry => entry.items.filter(item => item.tab.style.display !== 'none'));
             baseDomain = bounds(visibleItems);
+            if (period && baseDomain && period.initialStart !== null) {
+                baseDomain.min = Math.min(baseDomain.min, period.initialStart);
+            }
             domain = baseDomain;
             if (baseDomain && zoomLevel < zoomWindows.length) {
                 const latest = visibleItems.reduce((max, item) => Math.max(
@@ -292,6 +299,7 @@
         function destroy() {
             if (widthObserver) widthObserver.disconnect();
             else if (root.removeEventListener) root.removeEventListener('resize', refresh);
+            if (period) period.destroy();
             controls.clear();
         }
         return {refresh, sync, destroy};

@@ -1,6 +1,6 @@
 <div data-observation-detail-fragment>
                 {% if observation.resolved_hosts or observation.ptr_records %}
-                <div class="ip-hosts-block">
+                <div class="ip-hosts-block" data-period-block="hostnames">
                     <div class="ip-hosts-title">Hostnames</div>
                     <div class="ip-hosts-box">
                     {% if observation.resolved_hosts %}
@@ -20,7 +20,7 @@
                 {% if scripts %}
                     {% for script in scripts %}
                     {% set audit = script | cipher_audit %}
-                    <div class="ip-script-block">
+                    <div class="ip-script-block" data-period-block="nse:{{ script.id or 'script' }}">
                         <div class="ip-script-title">{{ "Cipher audit" if audit else script.id or "script" }}</div>
                         {% if script.id == "ssl-cert" %}
                         {% set cert_extensions = script.extensions or {} %}

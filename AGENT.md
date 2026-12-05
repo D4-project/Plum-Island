@@ -285,7 +285,7 @@ Its current contract is:
 
 - the `Scans Results` tab aggregates observations by port
 - each port header contains an SVG timeline: points at last_seen, ranges from first_seen to last_seen, sharing the visible observation time domain across ports for the selected hostname (or IP-only); changing the filter recomputes these bounds
-- the most recent matching observation is selected by default; timeline points select reports with mouse or keyboard, with all points and periods kept on one line even when close together; unknown dates remain accessible separately
+- the port histories share a resizable 30-day selection ending at the hostname group’s latest observation. The detail uses the latest result per script, latest Hostnames and TTL, and tags and engines within the selection. Selecting a point isolates its report. Unknown dates remain accessible separately.
 - a `Requested Hostname` dropdown is rendered before the port cards
 - the dropdown always includes `IP only` first, then all `fqdn_requested` values for that IP in alphabetical order
 - hostname choices come from Kvrocks `fqdn_requesteds:<uid>` metadata; only the selected group's full documents are fetched from Meilisearch, including on direct `?hostname=` links (no hostname means IP-only)

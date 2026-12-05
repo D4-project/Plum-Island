@@ -574,14 +574,23 @@ share the earliest/latest observation bounds for the selected requested hostname
 (or IP-only results). Changing the filter recomputes these bounds; hidden
 hostnames do not stretch the timeline. All points and periods stay on one line,
 and a single distinct date gets a centered 150-day window (about five months).
-Points may be close together or overlap. The latest matching result is selected
-when a group is first loaded; revisiting a cached group preserves its selection.
-Click a point, or focus it and press Enter/Space, to show its report.
+The yellow band initially covers the 30 days ending at the latest observation
+across the group's ports. It selects any report whose point or line touches the
+band, including either edge. Drag either edge, or focus it and use the arrow
+keys, to adjust the period for all ports. Each port shows the
+latest Hostnames block and latest output of each script in the period, with their
+source dates, all tags seen in the period, and the most recent TTL. Engine shows
+`multiple` when both scanners contributed. Ports without selected reports keep
+their timelines and have an empty detail area.
+Click a point, or focus it and press Enter/Space, to isolate its report. The band
+turns grey. Click inside the grey band or choose **Return to period** to restore
+the previous window. Revisiting a
+cached hostname group restores its selection.
 Points enlarge on hover/focus; the hover tooltip shows only the exact UTC
 `last_seen` date. Timeline tooltips use `YYYY-MM-DD HH:mm:ss` in UTC, without
 milliseconds. Results without usable
-dates remain available through separate buttons. No extra requests are made by
-the timeline; hostname changes fetch uncached groups on demand.
+dates remain available through separate buttons. Observation details are loaded
+on demand and reused when the selection changes.
 
 ## Passive DNS timeline
 

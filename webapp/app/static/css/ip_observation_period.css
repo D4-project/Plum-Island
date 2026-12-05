@@ -1,0 +1,45 @@
+.ip-period-toolbar { display: flex; align-items: center; gap: .75em; margin: .5em 0; }
+.ip-period-toolbar output { color: inherit; }
+.ip-period-band { fill: #eab308; fill-opacity: .25; }
+.ip-period-band.ip-period-inactive {
+    fill: #888;
+    fill-opacity: .16;
+    pointer-events: fill;
+    cursor: pointer;
+}
+.ip-period-inactive ~ :is(.ip-timeline-axis, .ip-timeline-label, .ip-timeline-range) {
+    pointer-events: none;
+}
+.ip-period-handle { fill: #c49300; fill-opacity: .45; cursor: ew-resize; touch-action: none; }
+.ip-period-handle:hover, .ip-period-handle:focus { fill-opacity: .9; }
+.ip-period-source-date { font-size: .8em; font-weight: normal; }
+.ip-period-toolbar [hidden], .ip-port-period[hidden], #ip-scan-summary [hidden] { display: none !important; }
+
+#ip-scan-group {
+    --ip-masscan-color: #8240a5;
+    --ip-masscan-active: #5d227d;
+}
+:root[data-plum-color-mode="dark"] #ip-scan-group {
+    --ip-masscan-color: #d29af7;
+    --ip-masscan-active: #eed2ff;
+}
+.ip-masscan-key { display: none; }
+#ip-scan-group:has(.ip-timeline-point[data-engine="masscan"]) .ip-masscan-key {
+    display: inline-flex;
+    align-items: center;
+    gap: .35em;
+}
+.ip-masscan-key::before {
+    content: "";
+    width: 1.4em;
+    border-top: 2px solid var(--ip-masscan-color);
+}
+#ip-scan-group .ip-timeline-range[data-engine="masscan"] { stroke: var(--ip-masscan-color); }
+#ip-scan-group .ip-timeline-point[data-engine="masscan"] .ip-timeline-dot { fill: var(--ip-masscan-color); }
+#ip-scan-group .ip-timeline-point[data-engine="masscan"]:is(:hover, :focus, [aria-pressed="true"]) .ip-timeline-dot {
+    fill: var(--ip-masscan-active);
+}
+#ip-scan-group .ip-timeline-point[data-engine="masscan"][aria-pressed="true"] .ip-timeline-dot,
+#ip-scan-group .ip-timeline-point[data-engine="masscan"]:focus .ip-timeline-hit {
+    stroke: var(--ip-masscan-active);
+}

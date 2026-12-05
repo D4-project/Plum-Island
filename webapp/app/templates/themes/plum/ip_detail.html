@@ -3,12 +3,12 @@
 {% block head_css %}
 {{ super() }}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/ip_latest_ptr.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ip_observation_period.css') }}">
 {% endblock %}
 
 {% block head_js %}
 {{ super() }}
 {% include 'scan_report_assets.html' %}
-<script src="{{ url_for('static', filename='js/ip_observation_details.js') }}" nonce="{{ baselib.get_nonce() }}" defer></script>
 <script src="{{ url_for('static', filename='js/ip_latest_ptr.js') }}" nonce="{{ baselib.get_nonce() }}" defer></script>
 {% endblock %}
 
@@ -53,7 +53,7 @@
         </div>
         {% block scan_summary %}
         <div id="ip-scan-summary">
-            {% if ip_tags %}
+            {% if ip_tags or port_cards %}
             <div class="ip-detail-tags" aria-label="Tags">
                 {% for tag in ip_tags %}
                 {{ render_ip_tag(tag) }}
@@ -133,6 +133,13 @@
     No scan result matches the selected hostname.
 </div>
 
+{% if port_cards %}
+<div class="ip-period-toolbar">
+    <output data-period-label aria-label="Selected observation period"></output>
+    <span class="ip-masscan-key">Masscan</span>
+    <button type="button" class="btn btn-default btn-xs" data-period-restore hidden>Return to period</button>
+</div>
+{% endif %}
 {% for port_card in port_cards %}
 {% set port_idx = loop.index0 %}
 <div class="panel panel-default ip-port-card">
@@ -185,6 +192,7 @@
                 role="presentation"
                 class="{% if loop.last %}active{% endif %}"
                 data-user-hostnames='{{ observation.user_hostnames | tojson }}'
+                data-engine="{{ observation.engine }}"
                 data-first-seen="{{ observation.first_seen_epoch if observation.first_seen_epoch is not none else '' }}"
                 data-last-seen="{{ observation.last_seen_epoch if observation.last_seen_epoch is not none else '' }}"
             >
@@ -201,6 +209,7 @@
             {% endfor %}
         </ul>
 
+        <div class="ip-port-period" hidden></div>
         <div class="tab-content ip-port-tab-content">
             {% for observation in port_card.observations %}
             <div
@@ -209,6 +218,7 @@
                 id="port-{{ port_idx }}-{{ loop.index0 }}"
                 data-user-hostnames='{{ observation.user_hostnames | tojson }}'
                 data-web-scheme="{{ observation.web_scheme }}"
+                data-ttl="{{ observation.reason_ttl if observation.reason_ttl is defined and observation.reason_ttl is not none else 'N/A' }}"
             >
                 <div class="ip-port-observation-meta">
                     <div class="ip-observation-dates">
@@ -379,6 +389,8 @@
 })();
 </script>
 
+<script src="{{ url_for('static', filename='js/ip_observation_details.js') }}" nonce="{{ baselib.get_nonce() }}"></script>
+<script src="{{ url_for('static', filename='js/ip_observation_period.js') }}"></script>
 <script src="{{ url_for('static', filename='js/ip_port_timeline.js') }}"></script>
 <script src="{{ url_for('static', filename='js/ip_pdns_timeline.js') }}"></script>
 <script src="{{ url_for('static', filename='js/ip_pdns_resolve.js') }}"></script>
@@ -586,7 +598,7 @@
     function updatePortSiteLink(card) {
         const button = card.querySelector('.ip-port-link');
         if (!button) return;
-        const pane = card.querySelector('.ip-port-tab-content > .tab-pane.active');
+        const pane = card.querySelector('.ip-port-period:not([hidden]), .ip-port-tab-content > .tab-pane.active');
         const scheme = pane ? pane.getAttribute('data-web-scheme') : '';
         const available = Boolean(buildPortSiteUrl(scheme, button.getAttribute('data-port')));
         button.hidden = !available;
@@ -596,7 +608,7 @@
 
     function openPortSite(button) {
         const card = button.closest('.ip-port-card');
-        const pane = card ? card.querySelector('.ip-port-tab-content > .tab-pane.active') : null;
+        const pane = card ? card.querySelector('.ip-port-period:not([hidden]), .ip-port-tab-content > .tab-pane.active') : null;
         const scheme = pane ? pane.getAttribute('data-web-scheme') : '';
         const url = buildPortSiteUrl(scheme, button.getAttribute('data-port'));
         if (url) window.open(url, '_blank', 'noopener,noreferrer');
@@ -696,8 +708,10 @@
     }
 
     const hostnameFilter = document.getElementById('scan-hostname-filter');
-    let portTimelines = window.PlumPortTimeline
-        ? window.PlumPortTimeline.mount(document) : null;
+    let portTimelines = null;
+    function mountPortHistory() {
+        portTimelines = window.PlumPortTimeline.mount(document, null, {period: true, updatePortSiteLink});
+    }
     if (window.jQuery) {
         window.jQuery('a[href="#ip-informations"]').on('shown.bs.tab', function () {
             loadInformation();
@@ -711,6 +725,7 @@
     if (hostnameFilter) {
         selectRequestedHostnameFromUrl(hostnameFilter);
         updatePortFilter();
+        mountPortHistory();
         window.PlumHostnameGroups.mount({
             select: hostnameFilter,
             container: document.getElementById('scan-group-container'),
@@ -719,8 +734,7 @@
                 if (portTimelines) portTimelines.destroy();
             },
             afterSwap: function () {
-                portTimelines = window.PlumPortTimeline
-                    ? window.PlumPortTimeline.mount(document) : null;
+                mountPortHistory();
                 document.querySelectorAll('.ip-port-card').forEach(updatePortSiteLink);
                 if (window.PlumObservationDetails) window.PlumObservationDetails.loadActive(document);
             }

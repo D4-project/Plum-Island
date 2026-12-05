@@ -1,8 +1,16 @@
 (function (root) {
     'use strict';
 
-    async function load(content) {
-        if (!content || content.dataset.state) return;
+    const requests = new WeakMap();
+    function load(content) {
+        if (!content || content.dataset.state === 'loaded') return;
+        if (!requests.has(content)) {
+            requests.set(content, fetchDetail(content).finally(() => requests.delete(content)));
+        }
+        return requests.get(content);
+    }
+
+    async function fetchDetail(content) {
         content.dataset.state = 'loading';
         content.textContent = 'Loading observation…';
         try {
