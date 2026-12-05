@@ -1,5 +1,8 @@
 # Unreleased
 
+- Detect WordPress from its REST API Link header or the combination of an
+  XML-RPC Pingback header and a `/wp-json/` Link, preserving existing signatures.
+
 - Show the TLS audit summary above collapsed details on the IP page. Use
   `cipher-audit` for new scans and retain support for the previous script ID.
 

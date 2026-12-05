@@ -320,6 +320,16 @@ def _document_field_matches(document, field, suffix, value):
         if not value:
             return False
     candidates = _normalized_document_values(document, field, script_id)
+    if field == "http_headval":
+        header, separator, value = value.partition(":")
+        if not separator or not value:
+            return False
+        prefix = header + ":"
+        candidates = [
+            candidate[len(prefix):]
+            for candidate in candidates
+            if candidate.startswith(prefix)
+        ]
     if suffix in ("like", "lk"):
         return any(value in candidate for candidate in candidates)
     if suffix in ("begin", "bg"):
