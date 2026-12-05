@@ -1,5 +1,11 @@
 # Unreleased
 
+- Match WatchGuard and Fireware certificate common names through the dedicated
+  subject/issuer CN fields, including `Fireware web CA`.
+- Fix common-name certificate criteria for FortiGate, Check Point, FileZilla,
+  Dell iDRAC, Barracuda CloudGen VPN, Synology, HP iLO, Netskope Borderless
+  SD-WAN and OPNsense; preserve full-DN and non-certificate signatures.
+
 - Detect ManageEngine Endpoint Central (formerly Desktop Central) when both
   `UEMJSESSIONID` and `dccookcsr` cookies are observed.
 
