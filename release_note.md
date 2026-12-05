@@ -1,5 +1,8 @@
 # Unreleased
 
+- Detect ManageEngine Endpoint Central (formerly Desktop Central) when both
+  `UEMJSESSIONID` and `dccookcsr` cookies are observed.
+
 - Detect WordPress from its REST API Link header or the combination of an
   XML-RPC Pingback header and a `/wp-json/` Link, preserving existing signatures.
 
