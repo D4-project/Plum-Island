@@ -112,8 +112,16 @@
         function renderSummary(entry, items, badges) {
             const {summary} = entry;
             summary.replaceChildren();
-            summary.hidden = !items.length || Boolean(single);
+            summary.hidden = Boolean(single) || initialStart === null;
             if (summary.hidden) return;
+            if (!items.length) {
+                delete summary.dataset.webScheme;
+                const message = doc.createElement('div');
+                message.className = 'text-muted';
+                message.textContent = 'No observations during this timeframe.';
+                summary.appendChild(message);
+                return;
+            }
             const newest = items[0].pane;
             const engines = new Set(items.map(item => item.engine));
             summary.dataset.webScheme = newest.dataset.webScheme;

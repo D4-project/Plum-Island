@@ -580,8 +580,8 @@ band, including either edge. Drag either edge, or focus it and use the arrow
 keys, to adjust the period for all ports. Each port shows the
 latest Hostnames block and latest output of each script in the period, with their
 source dates, all tags seen in the period, and the most recent TTL. Engine shows
-`multiple` when both scanners contributed. Ports without selected reports keep
-their timelines and have an empty detail area.
+`multiple` when both scanners contributed. Ports with no reports overlapping the selected period show
+“No observations during this timeframe.” below their timelines.
 Click a point, or focus it and press Enter/Space, to isolate its report. The band
 turns grey. Click the grey band, or focus it and press Enter or Space, to restore
 the previous window. The legend shows the line color of each scanner visible on
