@@ -124,7 +124,11 @@
             }
             const newest = items[0].pane;
             const engines = new Set(items.map(item => item.engine));
-            summary.dataset.webScheme = newest.dataset.webScheme;
+            // Items already belong to this port/hostname/window, newest first.
+            // An unidentified newer scan must not hide earlier web evidence.
+            const webObservation = items.find(item =>
+                ['http', 'https'].includes(item.pane.dataset.webScheme));
+            summary.dataset.webScheme = webObservation?.pane.dataset.webScheme || '';
             const meta = doc.createElement('div');
             meta.className = 'ip-port-observation-meta';
             const values = doc.createElement('span');

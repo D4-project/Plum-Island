@@ -1611,6 +1611,14 @@ class ScanProfiles(Model):
         """Keep stored profile parameters safe for shell-free agents."""
         return validate_nmap_additional_params(value)
 
+    def list_nses(self):
+        """Hide inactive Nmap scripts on Masscan profile list rows."""
+        return "" if self.scan_tool == "masscan" else self.nses
+
+    def list_nmap_additional_params(self):
+        """Hide inactive Nmap parameters without changing stored settings."""
+        return "" if self.scan_tool == "masscan" else self.nmap_additional_params
+
     @validates("priority")
     def validate_priority(self, key, value):
         """

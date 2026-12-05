@@ -462,6 +462,17 @@ class IpDetailLinksTest(unittest.TestCase):
             text=True,
         )
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for period checks")
+    def test_period_web_links(self):
+        """Keep web evidence within the selected port, hostname and period."""
+        subprocess.run(
+            [shutil.which("node"), str(Path(__file__).with_name("ip_observation_period_ui.js"))],
+            check=True,
+            timeout=20,
+            capture_output=True,
+            text=True,
+        )
+
     @unittest.skipUnless(shutil.which("node"), "Node.js required for IP link checks")
     def test_browser_links(self):
         """Check actual JS URL builders and observation switching."""
