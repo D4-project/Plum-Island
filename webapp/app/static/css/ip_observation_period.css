@@ -1,5 +1,5 @@
 .ip-period-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .75em; margin: .5em 0; }
-.ip-period-toolbar output { color: inherit; }
+.ip-period-toolbar output { padding: 0; font: inherit; color: inherit; }
 .ip-period-band { fill: #eab308; fill-opacity: .25; }
 .ip-period-band.ip-period-inactive {
     fill: #888;
