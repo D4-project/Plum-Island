@@ -17,6 +17,33 @@ from plum_settings.registry import SETTINGS, SettingsError, parse_value
 class DetectionStatsTest(unittest.TestCase):
     """Use the production reducer and Redis command shapes with isolated fixtures."""
 
+    def test_ten_most_frequent_servers_and_other(self):
+        counts = stats.DetectionCounts({})
+        for rank in range(1, 13):
+            product = f"server-{rank}"
+            tags = ["type:webserver", f"product:{product}"]
+            for host in range(1, 14 - rank):
+                counts.observe((8000 + rank, f"192.0.2.{host}"), tags, {product: tags})
+        chart = counts.snapshot(3_000_000, 0)["web"]
+        rows = [(row["label"], row["count"]) for row in chart["slices"]]
+        self.assertEqual(
+            rows,
+            [(f"server-{rank}", 13 - rank) for rank in range(1, 11)] + [("Other", 3)],
+        )
+        self.assertEqual(chart["total"], 78)
+
+    def test_existing_tls_snapshot_shows_current_labels(self):
+        counts = stats.DetectionCounts({})
+        counts.observe((443, "192.0.2.1"), {"proto:tls"}, {})
+        current = counts.snapshot(3_000_000, 0)
+        with TemporaryDirectory() as work:
+            path = Path(work)
+            old = counts.snapshot(3_000_000, 0)["tls"]
+            old["slices"][0]["label"] = "TLS only"
+            old["slices"][1]["label"] = "PQC ready"
+            stats.publish_snapshot(path, stats.CACHE_FILE, dict(current, tls=old))
+            self.assertEqual(stats.read_snapshot(path), current)
+
     def test_latest_informative_observation_per_chart(self):
         """Snapshots deduplicate endpoints and keep web and TLS evidence independent."""
         rules = {

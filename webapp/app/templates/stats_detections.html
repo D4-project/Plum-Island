@@ -7,8 +7,8 @@
 {% if detections.missing_sources %}<p role="status">Incomplete indexed port data for {{ "{:,}".format(detections.missing_sources) }} observations. Coverage may be incomplete.</p>{% endif %}
 <div class="detection-charts">
 {% for key, title, note in [
-  ('web', 'Web servers', 'Other includes unidentified HTTP servers, ambiguous detections and products outside the six most frequent.'),
-  ('tls', 'Post-quantum TLS', 'PQC ready includes every endpoint tagged proto:pqc_ready in the window. TLS only includes the remaining endpoints tagged proto:tls.')
+  ('web', 'Web servers', 'Other includes unidentified HTTP servers, ambiguous detections and products outside the displayed ranking.'),
+  ('tls', 'Post Quantum Cryptographic Security Protocols', 'Only SSL/TLS is audited here. PQC Ciphers ready counts ports tagged proto:pqc_ready at least once in the last 30 days. Non PQC Ciphers counts ports tagged proto:tls with no PQC detection in that window.')
 ] %}
   {% set chart = detections[key] %}
   <section class="stats-chart-panel" aria-labelledby="detection-{{ key }}">

@@ -516,8 +516,8 @@ class ScanStatsTest(unittest.TestCase):
                 **context,
             )
             self.assertEqual(charts.count('class="detection-distribution"'), 2)
-            self.assertIn("TLS only", charts)
-            self.assertIn("PQC ready", charts)
+            self.assertIn("Post Quantum Cryptographic Security Protocols", charts)
+            self.assertIn("Only SSL/TLS is audited here.", charts)
             self.assertIn('aria-current="page">Detections', charts)
             self.assertIn("Scheduled daily at 03:10 UTC", charts)
             downloads = re.findall(
@@ -534,10 +534,10 @@ class ScanStatsTest(unittest.TestCase):
                 },
                 {
                     f"plum-web-servers-{dates}.csv": [header, ["Other", "1", "100.0"]],
-                    f"plum-post-quantum-tls-{dates}.csv": [
+                    f"plum-post-quantum-cryptographic-security-protocols-{dates}.csv": [
                         header,
-                        ["TLS only", "1", "100.0"],
-                        ["PQC ready", "0", "0.0"],
+                        ["Non PQC Ciphers", "1", "100.0"],
+                        ["PQC Ciphers ready", "0", "0.0"],
                     ],
                 },
             )

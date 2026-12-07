@@ -50,15 +50,17 @@ calculation finishes, even while the detection charts are still being built.
 **Stats → Detections** reads a small, atomically replaced file in the controller's
 index state directory. Both charts count each distinct pair of open TCP port
 number and IP address once in the window. The web chart uses the latest server identified
-by a matching Antibodies rule and groups less common or unidentified servers under
-**Other**. For a single-port observation, the worker reads the tags emitted together
+by a matching Antibodies rule and lists the ten most frequent products. **Other**
+groups the remaining products and unidentified or ambiguous detections.
+For a single-port observation, the worker reads the tags emitted together
 by each matching rule. This keeps nginx separate from a CMS served on the same
 port. For older HTTP observations, it uses the indexed product and its web server
 classification in the rule catalogue when that association is unambiguous.
 Detections uses only Kvrocks. Within the 30-day window, the TLS total
 is the number of distinct TCP port/IP pairs tagged `proto:tls` or `proto:pqc_ready`.
-**PQC ready** counts a pair when any observation in the window has `proto:pqc_ready`.
-**TLS only** counts the remaining pairs with `proto:tls`. This expresses observed
+**Post Quantum Cryptographic Security Protocols** covers SSL/TLS only.
+**PQC Ciphers ready** counts a pair when any observation in the window has `proto:pqc_ready`.
+**Non PQC Ciphers** counts the remaining pairs with `proto:tls`. This expresses observed
 tag coverage. The chart does not read or interpret cipher audits.
 For older tagged scans without a per-port summary, the worker uses a single
 indexed TCP port/IP pair. Its original open/closed state is unavailable. Records

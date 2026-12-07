@@ -24,10 +24,24 @@ CACHE_FILE = "detection-stats-tcp-tags-v2.json"
 OVERVIEW_FILE = "stats-overview.json"
 REFRESH_REQUEST = "detection-stats.requested"
 REFRESH_LOCK = "detection-stats.lock"
-WEB_COLORS = ("#74adab", "#8ba6d1", "#d4ac80", "#a297ca", "#86b692", "#d696a3")
+WEB_COLORS = (
+    "#74adab",
+    "#8ba6d1",
+    "#d4ac80",
+    "#a297ca",
+    "#86b692",
+    "#d696a3",
+    "#c8bc6f",
+    "#7193aa",
+    "#be89af",
+    "#b38570",
+)
 NEUTRAL = "#98a4b0"
 CHART_TAGS = ("proto:http", "type:webserver", "proto:tls", "proto:pqc_ready")
 WEB_TAGS = frozenset({"proto:http", "type:webserver"})
+NON_PQC_LABEL = "Non PQC Ciphers"
+PQC_READY_LABEL = "PQC Ciphers ready"
+LEGACY_TLS_LABELS = {"TLS only": NON_PQC_LABEL, "PQC ready": PQC_READY_LABEL}
 
 
 def read_snapshot(directory, filename=CACHE_FILE):
@@ -39,6 +53,8 @@ def read_snapshot(directory, filename=CACHE_FILE):
         return None
     if filename == CACHE_FILE:
         _shorten_web_labels(snapshot["web"])
+        for row in snapshot["tls"]["slices"]:
+            row["label"] = LEGACY_TLS_LABELS.get(row["label"], row["label"])
     return snapshot
 
 
@@ -190,8 +206,8 @@ class DetectionCounts:
             "web": web_chart,
             "tls": _chart(
                 [
-                    ("TLS only", len(self.tls) - pqc_ready, NEUTRAL),
-                    ("PQC ready", pqc_ready, "#74adab"),
+                    (NON_PQC_LABEL, len(self.tls) - pqc_ready, NEUTRAL),
+                    (PQC_READY_LABEL, pqc_ready, "#74adab"),
                 ]
             ),
             "missing_sources": missing,
