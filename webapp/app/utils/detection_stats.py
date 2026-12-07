@@ -10,8 +10,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from plum_antibodies import MAX_WEB_SERVER_NAME_LENGTH
-
 from app.utils.index_generations import (
     ACTIVE,
     CONTROL,
@@ -96,8 +94,8 @@ def _chart(rows):
 
 
 def _shorten_web_labels(chart):
-    """Keep legacy labels short and distinct after counting by full product name."""
-    limit = MAX_WEB_SERVER_NAME_LENGTH
+    """Keep display labels short and distinct after counting by full product name."""
+    limit = 25
     slices = chart["slices"]
     used = {row["label"] for row in slices if len(row["label"]) <= limit}
     for row in slices:

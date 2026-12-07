@@ -61,10 +61,9 @@ indexed TCP port/IP pair. Its original open/closed state is unavailable. Records
 with ambiguous port identity are counted as incomplete. Both tabs display their
 last successful update. Each Detections chart has a **CSV** button to download
 its categories, port counts and percentage shares for the displayed window.
-The controller limits web server product names to 25 characters when saving or
-importing a rule. Existing longer names appear abbreviated in the chart and its
-CSV. Products are counted by their full name. A numeric suffix distinguishes
-abbreviations that would otherwise be identical.
+The web server chart and its CSV abbreviate labels to 25 characters. Rules keep
+the full product names, which the statistics use for counting. A numeric suffix
+distinguishes labels that would otherwise have the same abbreviation.
 
 ## Cards and field help
 

@@ -30,29 +30,17 @@ class TagSyntaxTests(unittest.TestCase):
         """Allow scan documents to have no computed tags."""
         self.assertEqual(normalize_tags([]), [])
 
-    def test_web_server_name_limit_at_rule_write_boundaries(self):
-        """Validate new rule input while historical tags and rule removal stay readable."""
-        for size in (25, 26):
-            product = "product:" + "x" * size
-            tags = ["type:webserver", product]
-            document = (
-                "name: example\nuuid: 9fc4762c-406d-4765-9c72-1353ae8579ae\n"
-                f"description: Example\nquery: port:80\ntags: [{', '.join(tags)}]\n"
-            )
-            if size == 25:
-                self.assertEqual(parse_tag_rule_yaml(document)["tags"], tags)
-                self.assertEqual(
-                    normalize_tag_rule_fields("Example", "port:80", tags)["tags"], tags
-                )
-            else:
-                with self.assertRaisesRegex(TagValidationError, "at most 25"):
-                    normalize_tag_rule_fields("Example", "port:80", tags)
-                with self.assertRaisesRegex(TagValidationError, "at most 25"):
-                    parse_tag_rule_yaml(document)
-                self.assertEqual(
-                    parse_tag_rule_yaml(document, validate_operands=False)["tags"], tags
-                )
-                self.assertEqual(normalize_tags(tags), tags)
+    def test_web_server_names_survive_yaml_import_and_editor(self):
+        """Store the full product name even when charts abbreviate it."""
+        tags = ["type:webserver", "product:example-enterprise-http-server"]
+        document = (
+            "name: example\nuuid: 9fc4762c-406d-4765-9c72-1353ae8579ae\n"
+            f"description: Example\nquery: port:80\ntags: [{', '.join(tags)}]\n"
+        )
+        self.assertEqual(parse_tag_rule_yaml(document)["tags"], tags)
+        self.assertEqual(
+            normalize_tag_rule_fields("Example", "port:80", tags)["tags"], tags
+        )
 
     def test_matching_rules_can_share_a_tag(self):
         """Collapse duplicate tags contributed by different matched rules."""
