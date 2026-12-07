@@ -27,6 +27,7 @@ REFRESH_LOCK = "detection-stats.lock"
 WEB_COLORS = ("#74adab", "#8ba6d1", "#d4ac80", "#a297ca", "#86b692", "#d696a3")
 NEUTRAL = "#98a4b0"
 CHART_TAGS = ("proto:http", "type:webserver", "proto:tls", "proto:pqc_ready")
+WEB_TAGS = frozenset({"proto:http", "type:webserver"})
 
 
 def read_snapshot(directory, filename=CACHE_FILE):
@@ -112,6 +113,10 @@ def _shorten_web_labels(chart):
         used.add(short)
 
 
+def _products(tags):
+    return {tag[8:] for tag in tags if tag.startswith("product:")}
+
+
 class DetectionCounts:
     """Consume newest first. A less informative scan can establish membership only."""
 
@@ -122,31 +127,39 @@ class DetectionCounts:
         other_products = set()
         for rule_id, rule in rules.items():
             tags = set(rule["tags"])
-            products = {tag[8:] for tag in tags if tag.startswith("product:")}
+            products = _products(tags)
             if "type:webserver" in tags:
                 self.web_products[rule_id] = products
-            else:
+            elif any(tag.startswith("type:") for tag in tags):
                 other_products.update(products)
         self.unambiguous = set().union(*self.web_products.values()) - other_products
 
+    def _web_products_for_observation(self, tags, contributions):
+        """Associate products with the rule that emitted them on this one port."""
+        if not contributions:
+            return _products(tags) & self.unambiguous
+        products = set()
+        for rule_id, emitted in contributions.items():
+            observed = _products(emitted)
+            if "type:webserver" in emitted:
+                products.update(observed)
+            elif rule_id in self.web_products:
+                products.update(observed & self.web_products[rule_id])
+            elif not any(tag.startswith("type:") for tag in emitted):
+                products.update(observed & self.unambiguous)
+        return products
+
     def observe(self, endpoint, tags, contributions):
         """Keep the newest web product and whether the endpoint ever had a PQC tag."""
-        if "proto:http" in tags or "type:webserver" in tags:
-            if self.web.setdefault(endpoint, None) is None and "type:webserver" in tags:
-                products = {
-                    product
-                    for rule in contributions
-                    for product in self.web_products.get(rule, ())
-                    if f"product:{product}" in tags
-                }
-                if not contributions:
-                    products = {
-                        tag[8:] for tag in tags if tag.startswith("product:")
-                    } & self.unambiguous
-                if products:
-                    self.web[endpoint] = (
-                        next(iter(products)) if len(products) == 1 else "Other"
-                    )
+        if (
+            not WEB_TAGS.isdisjoint(tags)
+            and self.web.setdefault(endpoint, None) is None
+        ):
+            products = self._web_products_for_observation(tags, contributions)
+            if products:
+                self.web[endpoint] = (
+                    next(iter(products)) if len(products) == 1 else "Other"
+                )
         if "proto:pqc_ready" in tags:
             self.tls[endpoint] = True
         elif "proto:tls" in tags:
@@ -256,24 +269,37 @@ def _add_page(counts, client, uids):
     observations, missing = _tagged_endpoints(
         client, [uid for uid in uids if uid in matches]
     )
-    pipe = client.pipeline(transaction=False)
-    products_needed = set()
-    for uid, endpoint, port_tags in observations:
-        if "type:webserver" in matches[uid] and counts.web.get(endpoint) is None:
-            products_needed.add(uid)
-            pipe.get(f"contributions:{uid}")
-            if port_tags is None:
+    web_uids = [
+        uid
+        for uid, endpoint, _ in observations
+        if not WEB_TAGS.isdisjoint(matches[uid]) and counts.web.get(endpoint) is None
+    ]
+    contributions = {}
+    if web_uids:
+        pipe = client.pipeline(transaction=False)
+        pipe.mget(*(f"contributions:{uid}" for uid in web_uids))
+        contributions = {
+            uid: json.loads(raw) if raw else {}
+            for uid, raw in zip(web_uids, pipe.execute()[0])
+        }
+        # Older observations may have only UID tags, or an incomplete port summary.
+        legacy = [
+            uid for uid in web_uids if not contributions[uid] and counts.unambiguous
+        ]
+        if legacy:
+            pipe = client.pipeline(transaction=False)
+            for uid in legacy:
                 pipe.smembers(f"tags:{uid}")
+            for uid, indexed_tags in zip(legacy, pipe.execute()):
+                matches[uid].update(
+                    tag for tag in indexed_tags if tag.startswith("product:")
+                )
 
-    proofs = iter(pipe.execute() if products_needed else ())
     for uid, endpoint, port_tags in observations:
         tags = matches[uid]
-        contributions = {}
-        if uid in products_needed:
-            contributions = json.loads(next(proofs) or "{}")
-            products = port_tags if port_tags is not None else next(proofs)
-            tags.update(tag for tag in products if tag.startswith("product:"))
-        counts.observe(endpoint, tags, contributions)
+        if uid in contributions and not contributions[uid] and port_tags:
+            tags.update(tag for tag in port_tags if tag.startswith("product:"))
+        counts.observe(endpoint, tags, contributions.get(uid, {}))
     return missing
 
 
@@ -327,8 +353,9 @@ def refresh_snapshot(raw, directory, stopping):
     """Calculate the detection charts while the scheduler owns the refresh lock."""
     end = int(time.time())
     generation = raw.get(ACTIVE) or ""
-    published = read_json(raw, "published") or read_json(raw, "desired") or {}
-    counts = DetectionCounts(published.get("rules", {}))
+    # Live ingestion may already use newly committed rules during a historical retag.
+    catalogue = read_json(raw, "desired") or read_json(raw, "published") or {}
+    counts = DetectionCounts(catalogue.get("rules", {}))
     client = GenerationClient(raw, generation)
     missing = 0
     pages = _history_pages(client, end)

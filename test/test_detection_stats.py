@@ -30,15 +30,19 @@ class DetectionStatsTest(unittest.TestCase):
         counts.observe(
             endpoint,
             {"type:webserver", "product:nginx", "product:wordpress"},
-            {"n", "w"},
+            {"n": rules["n"]["tags"], "w": rules["w"]["tags"]},
         )
         counts.observe(
             endpoint,
             {"type:webserver", "product:httpd", "proto:pqc_ready"},
-            {"a"},
+            {"a": rules["a"]["tags"]},
         )
         counts.observe((22, "192.0.2.1"), {"proto:ssh"}, {})
-        counts.observe((80, "192.0.2.1"), {"proto:http", "product:wordpress"}, {"w"})
+        counts.observe(
+            (80, "192.0.2.1"),
+            {"proto:http", "product:wordpress"},
+            {"w": rules["w"]["tags"]},
+        )
         counts.observe((8443, "192.0.2.1"), {"proto:tls"}, {})
         counts.observe((443, "192.0.2.1"), {"proto:pqc_ready"}, {})
         result = counts.snapshot(3_000_000, 0)
@@ -88,6 +92,50 @@ class DetectionStatsTest(unittest.TestCase):
         )
         self.assertEqual(counts.web, {(8443, "192.0.2.1"): "nginx"})
 
+    def test_web_products_from_indexed_observations_with_partial_port_tags(self):
+        """Recover product evidence on single TCP ports across rule revisions."""
+        uids = ["new-http", "nginx", "apache", "historical", "ambiguous", "cms"]
+        client = make_indexer(
+            {
+                "tag:proto:http": set(uids),
+                "tag:type:webserver": {"nginx", "ambiguous"},
+                "tags:apache": {"proto:http", "product:httpd", "product:wordpress"},
+                "tags:cms": {"proto:http", "product:wordpress"},
+            }
+        ).r
+        cms = ["type:cms", "product:wordpress"]
+        for uid, port in zip(uids, [443, 443, 80, 8080, 8000, 8888]):
+            client.strings[f"uid:{uid}"] = "192.0.2.10"
+            client.strings[f"scan_port:{uid}"] = json.dumps(
+                {"protocol": "tcp", "open_tcp_port": port, "tags": []}
+            )
+        client.strings["contributions:nginx"] = json.dumps(
+            {"old-nginx-id": ["type:webserver", "product:nginx"], "cms": cms}
+        )
+        client.strings["contributions:historical"] = json.dumps(
+            {"apache-id": ["proto:http", "product:httpd"]}
+        )
+        client.strings["contributions:ambiguous"] = json.dumps(
+            {
+                "a": ["type:webserver", "product:nginx"],
+                "b": ["type:webserver", "product:httpd"],
+            }
+        )
+        counts = stats.DetectionCounts(
+            {
+                "apache-id": {"tags": ["type:webserver", "product:httpd"]},
+                "default-page": {"tags": ["proto:http", "product:httpd"]},
+                "cms": {"tags": cms},
+            }
+        )
+        self.assertEqual(stats._add_page(counts, client, uids), 0)
+        chart = counts.snapshot(3_000_000, 0)["web"]
+        self.assertEqual(chart["total"], 5)
+        self.assertEqual(
+            {row["label"]: row["count"] for row in chart["slices"]},
+            {"Apache HTTP Server": 2, "nginx": 1, "Other": 2},
+        )
+
     def test_long_legacy_products_keep_separate_counts_and_short_cached_labels(self):
         """Both fresh and pre-upgrade snapshots supply the same labels to HTML and CSV."""
         prefix = "example-web-server-family"
@@ -97,7 +145,8 @@ class DetectionStatsTest(unittest.TestCase):
         }
         counts = stats.DetectionCounts(rules)
         for port, name in enumerate([products[0], *products], 80):
-            counts.observe((port, "192.0.2.1"), set(rules[name]["tags"]), {name})
+            tags = rules[name]["tags"]
+            counts.observe((port, "192.0.2.1"), set(tags), {name: tags})
         snapshot = counts.snapshot(4_000_000, 0)
         chart = snapshot["web"]
         rows = [(row["label"], row["count"]) for row in chart["slices"]]
@@ -122,6 +171,37 @@ class DetectionStatsTest(unittest.TestCase):
             self.assertEqual(
                 [(row["label"], row["count"]) for row in restored["slices"]], rows
             )
+
+    def test_committed_taxonomy_can_classify_an_already_observed_product(self):
+        """A taxonomy update need not retag an HTTP port to classify its known product."""
+        client = make_indexer(
+            {
+                "tag:proto:http": {"old"},
+                "port_protocols:old": {"tcp/80"},
+                "tags:old": {"proto:http", "product:nginx"},
+            }
+        ).r
+        client.strings["uid:old"] = "192.0.2.1"
+        published = {"rules": {"n": {"tags": ["proto:http", "product:nginx"]}}}
+        desired = {"rules": {"n": {"tags": ["type:webserver", "product:nginx"]}}}
+        raw = Mock()
+        raw.get.side_effect = {
+            stats.ACTIVE: "previous",
+            stats.CONTROL + "published": json.dumps(published),
+            stats.CONTROL + "desired": json.dumps(desired),
+        }.get
+        with TemporaryDirectory() as work, patch.object(
+            stats, "GenerationClient", return_value=client
+        ), patch.object(stats, "_foreground_busy", return_value=False), patch.object(
+            stats, "_history_pages", return_value=iter([["old"]])
+        ):
+            stats.refresh_snapshot(raw, Path(work), lambda: False)
+            web = stats.read_snapshot(Path(work))["web"]
+        self.assertEqual(web["total"], 1)
+        self.assertEqual(
+            [(r["label"], r["count"]) for r in web["slices"]],
+            [("nginx", 1), ("Other", 0)],
+        )
 
     def test_each_open_tcp_port_counts_once_per_ip(self):
         """Duplicate observations across engines and pages share the same port/IP."""
