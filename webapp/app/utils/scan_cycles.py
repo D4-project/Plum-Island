@@ -333,6 +333,14 @@ def reconcile_scanprofile_cycle(
         cycle.completed_target_count = completed_count
         cycle.scan_unit_count = target_count
         cycle.completed_scan_unit_count = completed_count
+        if legacy_target_count and cycle.preparation_status in {"queued", "no_matches"}:
+            if (
+                db.session.query(FilteredScanTargets.id)
+                .filter_by(cycle_id=cycle.id, status="pending", job_id=None)
+                .first()
+                is not None
+            ):
+                cycle.preparation_status = "ready"
         preparation_done = cycle.preparation_status in {
             "queued",
             "no_matches",
@@ -362,6 +370,7 @@ def reconcile_scanprofile_cycle(
     completed_state_query = (
         state_query.filter(
             TargetScanStates.working.is_(False),
+            TargetScanStates.requeue_required.is_(False),
             TargetScanStates.last_scan.isnot(None),
             TargetScanStates.last_scan >= cycle.started_at,
         )

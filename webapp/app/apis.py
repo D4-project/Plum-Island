@@ -402,15 +402,25 @@ def _sync_completed_job_targets(session, job):
     for target, pending in targets:
         request_network_refresh(target)
         if not pending:
-            completed_at = utcnow_naive()
-            target.last_previous_scan = ensure_utc_naive(target.last_scan)
-            target.last_scan = completed_at
-            for state in target.scan_states:
-                if state.scanprofile_id == job.scanprofile_id:
-                    state.working = False
+            state = next(
+                (
+                    item
+                    for item in target.scan_states
+                    if item.scanprofile_id == job.scanprofile_id
+                ),
+                None,
+            )
+            if state is not None:
+                state.working = False
+            # A sibling slice was retired. Only the replacement generation can
+            # advance the history of the whole configured target.
+            if state is None or not state.requeue_required:
+                completed_at = utcnow_naive()
+                target.last_previous_scan = ensure_utc_naive(target.last_scan)
+                target.last_scan = completed_at
+                if state is not None:
                     state.last_previous_scan = ensure_utc_naive(state.last_scan)
                     state.last_scan = completed_at
-                    break
         target.working = any(state.working for state in target.scan_states)
 
 

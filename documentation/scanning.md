@@ -50,6 +50,7 @@ The authoritative runtime stats are stored in `target_scan_states` and visible i
 For each `target/profile` pair, Plum tracks:
 
 - `working`: at least one job for this target/profile is still running or pending
+- `requeue_required`: the scheduler must regenerate this target after retiring old jobs
 - `last_scan`: completion time of the latest finished scan cycle for this target/profile
 - `last_previous_scan`: completion time of the previous finished scan cycle for this target/profile
 - `cycle`: time delta between `last_scan` and `last_previous_scan`
@@ -343,6 +344,19 @@ Relevant settings:
 
 - `SCHEDULER_PRIORITY_RETAG_BATCH_SIZE`: queued jobs updated per profile and scheduler tick
 - `SCHEDULER_ORPHAN_SWEEP_BATCH_SIZE`: stuck target/profile working states repaired per orphan sweep
+
+When a Masscan profile has queued jobs without an address family, the scheduler
+uses the same per-tick limit and commits up to eight jobs per transaction. Each
+commit updates the affected targets and releases the database writer. After an
+interruption, the next tick picks up the remaining queued jobs. A partial report
+can release the target once all older jobs return. Its scan date advances only
+after the regenerated work finishes. Regeneration covers the whole configured
+target, including any slice that already returned.
+
+For a running filtered cycle, surviving SQL work keeps its original ports,
+target and address family. When a matching Kvrocks job exists, Plum attaches
+the SQL row to it. Otherwise the scheduler queues the outstanding group when a
+compatible agent is available. The cycle stays open while work is pending.
 
 ## Queue selection
 

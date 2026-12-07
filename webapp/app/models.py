@@ -34,6 +34,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     or_,
+    text,
 )
 from flask_appbuilder.models.mixins import FileColumn
 from sqlalchemy import event, func, inspect
@@ -1142,6 +1143,14 @@ class TargetScanStates(Model):
 
     __tablename__ = "target_scan_states"
     __table_args__ = (
+        Index(
+            "idx_target_state_requeue",
+            "requeue_required",
+            "scanprofile_id",
+            "working",
+            "target_id",
+            sqlite_where=text("requeue_required = 1"),
+        ),
         UniqueConstraint(
             "target_id",
             "scanprofile_id",
@@ -1153,6 +1162,9 @@ class TargetScanStates(Model):
     target_id = Column(Integer, ForeignKey("targets.id"), nullable=False)
     scanprofile_id = Column(Integer, ForeignKey("scanprofiles.id"), nullable=False)
     working = Column(Boolean, default=False)
+    requeue_required = Column(
+        Boolean, default=False, nullable=False, server_default="0"
+    )
     last_scan = Column(DateTime, default=None)
     last_previous_scan = Column(DateTime, default=None)
 
@@ -1478,10 +1490,14 @@ class FilteredScanTargets(Model):
     __tablename__ = "filtered_scan_targets"
     __table_args__ = (
         UniqueConstraint(
-            "cycle_id", "target_kind", "target_value", "scan_family",
-            name="uq_filtered_cycle_target_family"
+            "cycle_id",
+            "target_kind",
+            "target_value",
+            "scan_family",
+            name="uq_filtered_cycle_target_family",
         ),
         Index("idx_filtered_cycle_status_ports", "cycle_id", "status", "ports"),
+        Index("idx_filtered_scan_targets_job", "job_id"),
     )
 
     id = Column(Integer, primary_key=True)

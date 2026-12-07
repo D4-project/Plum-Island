@@ -30,12 +30,12 @@ from netaddr import AddrFormatError, IPNetwork, cidr_merge
 import meilisearch
 from meilisearch.errors import MeilisearchError
 from nmap2json.smarthash import port_smart_hash
-from .utils.scanner_reports import normalize_masscan_port
 from requests.exceptions import HTTPError
-from sqlalchemy import bindparam, false, func, or_, text
+from sqlalchemy import bindparam, func, or_, text, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload
 from . import db
+from .utils.scanner_reports import normalize_masscan_port
 from .models import (
     Bots,
     FilteredScanTargets,
@@ -139,6 +139,8 @@ QUEUE_GENERATION_ZERO_LOG_INTERVAL_SECONDS = 300
 DEFAULT_ORPHAN_SWEEP_INTERVAL_SECONDS = 900
 DEFAULT_ORPHAN_SWEEP_BATCH_SIZE = 2000
 DEFAULT_PRIORITY_RETAG_BATCH_SIZE = 1000
+# Each legacy job can reference up to 256 targets sharing SQLite's writer.
+FAMILYLESS_REQUEUE_BATCH_SIZE = 8
 JOB_CLEANUP_INTERVAL_MINUTES = 10
 JOB_CLEANUP_BATCH_SIZE = 128
 MAX_JOB_CLEANUP_BATCHES = 4
@@ -1112,13 +1114,18 @@ def _load_due_states_for_profile(
         return [row[0] for row in rows]
 
     state_ids = select_state_ids(
-        "tss.last_scan IS NULL",
-        "tss.target_id ASC",
-        state_limit,
-        "never_scanned",
+        "tss.requeue_required = 1", "tss.target_id ASC", state_limit, "requeue"
+    )
+    state_ids.extend(
+        select_state_ids(
+            "tss.last_scan IS NULL AND tss.requeue_required = 0",
+            "tss.target_id ASC",
+            state_limit - len(state_ids),
+            "never_scanned",
+        )
     )
     remaining = state_limit - len(state_ids)
-    expired_filter = "tss.last_scan <= :cutoff"
+    expired_filter = "tss.last_scan <= :cutoff AND tss.requeue_required = 0"
     if cycle_started_at is not None:
         expired_filter += " AND tss.last_scan < :cycle_started_at"
     state_ids.extend(
@@ -1338,6 +1345,7 @@ def _enqueue_profile_job(
         if not completed:
             target.working = True
     for state in chunk["states"]:
+        state.requeue_required = False
         if not completed:
             state.working = True
     db.session.add(new_job)
@@ -1580,11 +1588,125 @@ def _stage_jobs_for_profile(
     }
 
 
+def _new_filtered_job(cycle, scan_nses, uid, metadata, candidates):
+    """Build the same executable job for Kvrocks and surviving SQL work."""
+    profile = cycle.scanprofile
+    target_ids = {candidate["target_id"] for candidate in candidates}
+    job = Jobs(
+        uid=uid,
+        job=",".join(candidate["value"] for candidate in candidates),
+        scanprofile=profile,
+        scanprofile_name=profile.name,
+        scanprofile_cycle=cycle,
+        scan_ports=metadata["ports"],
+        scan_nses=scan_nses,
+        scan_tool=profile.scan_tool or "nmap",
+        scan_family=metadata.get("family"),
+        nmap_additional_params=profile.nmap_additional_params,
+        detect_protocol=bool(profile.detect_protocol),
+        scan_unit_count=len(candidates),
+        priority=profile.priority or 0,
+        targets=db.session.query(Targets).filter(Targets.id.in_(target_ids)).all(),
+    )
+    db.session.add(job)
+    return job
+
+
+def _stage_legacy_filtered_job(profile, cycle, scan_nses, families):
+    """Claim one SQL group and attach it to a job in the same transaction."""
+    pending = db.session.query(FilteredScanTargets).filter_by(
+        cycle_id=cycle.id, status="pending", job_id=None
+    )
+    runnable = pending
+    if families is not None:
+        if not families:
+            return False
+        runnable = runnable.filter(
+            or_(
+                FilteredScanTargets.scan_family.in_(families),
+                FilteredScanTargets.scan_family.is_(None),
+            )
+        )
+    group = (
+        runnable.with_entities(
+            FilteredScanTargets.target_kind,
+            FilteredScanTargets.ports,
+            FilteredScanTargets.scan_family,
+        )
+        .order_by(FilteredScanTargets.scan_family.is_(None), FilteredScanTargets.id)
+        .first()
+    )
+    if group is None:
+        return False
+
+    selector = dict(group._mapping)
+    rows = (
+        runnable.filter_by(**selector)
+        .order_by(FilteredScanTargets.id)
+        .limit(JOB_TARGET_CHUNK_SIZE)
+        .all()
+    )
+    if not rows:
+        return False
+    ids = [row.id for row in rows]
+    current = (
+        db.session.query(ScanProfileCycles.id)
+        .join(ScanProfiles, ScanProfiles.id == ScanProfileCycles.scanprofile_id)
+        .filter(
+            ScanProfileCycles.id == cycle.id,
+            ScanProfileCycles.status == "running",
+            ScanProfileCycles.filter_revision == ScanProfiles.filter_revision,
+            ScanProfiles.scan_enabled.is_(True),
+            ScanProfiles.scan_tool == profile.scan_tool,
+            ScanProfiles.apply_to_all.is_(False),
+            ScanProfiles.search_query != "",
+        )
+        .exists()
+    )
+    group_rows = pending.filter_by(**selector).filter(
+        FilteredScanTargets.id.in_(ids), current
+    )
+    if group_rows.update(
+        {FilteredScanTargets.status: "queued"}, synchronize_session=False
+    ) != len(ids):
+        db.session.rollback()
+        return False
+
+    if families is not None and group.scan_family is None:
+        # Detached pre-family SQL rows can survive an upgrade. Normalize one
+        # bounded group; its supported families are runnable on the next tick.
+        _restore_filtered_target_families(rows)
+        db.session.query(FilteredScanTargets).filter(
+            FilteredScanTargets.id.in_(ids)
+        ).update({FilteredScanTargets.status: "pending"}, synchronize_session=False)
+        db.session.commit()
+        return False
+
+    candidates = [
+        {"target_id": row.configured_target_id, "value": row.target_value}
+        for row in rows
+    ]
+    job = _new_filtered_job(
+        cycle,
+        scan_nses,
+        str(uuid.uuid4()),
+        {"ports": group.ports, "family": group.scan_family},
+        candidates,
+    )
+    db.session.flush()
+    db.session.query(FilteredScanTargets).filter(
+        FilteredScanTargets.id.in_(ids)
+    ).update({FilteredScanTargets.job_id: job.id}, synchronize_session=False)
+    db.session.commit()
+    return True
+
+
 def _stage_filtered_jobs(profile, cycle, scan_nses, max_jobs, deadline=None):
     """Consume prepared Kvrocks groups into replay-safe SQL jobs."""
     jobs_created = 0
     if deadline is None:
         deadline = time.perf_counter() + DEFAULT_QUEUE_TIME_BUDGET_SECONDS
+    cycle_id = cycle.id
     store = FilteredWorkStore(
         db.app.config["KVROCKS_IDX"].raw, cycle.id, cycle.filter_revision
     )
@@ -1592,6 +1714,12 @@ def _stage_filtered_jobs(profile, cycle, scan_nses, max_jobs, deadline=None):
         _available_masscan_families(bool(profile.detect_protocol))
         if profile.scan_tool == "masscan"
         else None
+    )
+    legacy_pending = db.session.query(FilteredScanTargets).filter_by(
+        cycle_id=cycle.id, status="pending", job_id=None
+    )
+    has_legacy = (
+        legacy_pending.with_entities(FilteredScanTargets.id).first() is not None
     )
     groups = iter(store.iter_groups())
     current_group = None
@@ -1632,34 +1760,60 @@ def _stage_filtered_jobs(profile, cycle, scan_nses, max_jobs, deadline=None):
         job_uid = str(uuid.UUID(digest[:32]))
         job = db.session.query(Jobs).filter_by(uid=job_uid).one_or_none()
         if job is None:
-            target_ids = sorted({candidate["target_id"] for candidate in candidates})
-            targets = (
-                db.session.query(Targets).filter(Targets.id.in_(target_ids)).all()
+            job = _new_filtered_job(
+                cycle,
+                scan_nses,
+                job_uid,
+                metadata,
+                candidates,
             )
-            job = Jobs(
-                uid=job_uid,
-                job=",".join(candidate["value"] for candidate in candidates),
-                scanprofile=profile,
-                scanprofile_name=profile.name,
-                scanprofile_cycle=cycle,
-                scan_ports=metadata["ports"],
-                scan_nses=scan_nses,
-                nmap_additional_params=profile.nmap_additional_params,
-                scan_tool=profile.scan_tool or "nmap",
-                scan_family=metadata.get("family"),
-                detect_protocol=bool(profile.detect_protocol),
-                scan_unit_count=len(candidates),
-                priority=profile.priority or 0,
-            )
-            job.targets.extend(targets)
-            db.session.add(job)
-            db.session.commit()
             jobs_created += 1
+        if has_legacy:
+            # A saved search can rediscover a pending SQL row. Attach it to the
+            # same job before acknowledging Kvrocks, including on replay.
+            identities = [(c["target_id"], c["value"]) for c in candidates]
+            db.session.flush()
+            legacy_pending.filter_by(
+                ports=metadata["ports"],
+                target_kind=metadata["kind"],
+                scan_family=metadata.get("family"),
+            ).filter(
+                tuple_(
+                    FilteredScanTargets.configured_target_id,
+                    FilteredScanTargets.target_value,
+                ).in_(identities)
+            ).update(
+                {
+                    FilteredScanTargets.job_id: job.id,
+                    FilteredScanTargets.status: (
+                        "completed" if job.finished else "queued"
+                    ),
+                },
+                synchronize_session=False,
+            )
+        db.session.commit()
         store.acknowledge(group_id, members)
     if store.empty():
         store.reset()
-        cycle = db.session.get(ScanProfileCycles, cycle.id)
-        cycle.preparation_status = "queued"
+        while has_legacy and jobs_created < max_jobs and time.perf_counter() < deadline:
+            if not _stage_legacy_filtered_job(
+                profile, cycle, scan_nses, available_families
+            ):
+                break
+            jobs_created += 1
+        preparation_status = (
+            "ready"
+            if legacy_pending.with_entities(FilteredScanTargets.id).first()
+            else "queued"
+        )
+        db.session.query(ScanProfileCycles).filter(
+            ScanProfileCycles.id == cycle_id,
+            ScanProfileCycles.status == "running",
+            ScanProfileCycles.preparation_status.in_(("ready", "queued")),
+        ).update(
+            {ScanProfileCycles.preparation_status: preparation_status},
+            synchronize_session=False,
+        )
         db.session.commit()
     return jobs_created
 
@@ -2361,106 +2515,160 @@ def task_create_jobs():
     }
 
 
-def _requeue_familyless_masscan_jobs(profile, limit):
-    """Regenerate queued pre-family jobs as explicit Masscan family slices."""
-    if profile.scan_tool != "masscan":
-        return 0
-    jobs = (
+def _restore_filtered_target_families(rows):
+    """Return filtered work to its cycle when retiring legacy queued jobs."""
+    for row in rows:
+        if row.scan_family:
+            family = row.scan_family
+        elif row.target_kind == "fqdn":
+            family = "ipv4"
+            db.session.add(
+                FilteredScanTargets(
+                    cycle_id=row.cycle_id,
+                    configured_target_id=row.configured_target_id,
+                    target_kind=row.target_kind,
+                    target_value=row.target_value,
+                    scan_family="ipv6",
+                    ports=row.ports,
+                    completed_ports=row.completed_ports,
+                    status="pending",
+                )
+            )
+        else:
+            try:
+                family = f"ipv{ipaddress.ip_address(row.target_value).version}"
+            except ValueError:
+                logger.warning(
+                    "Cannot infer family for filtered target %s", row.target_value
+                )
+                continue
+        row.scan_family = family
+        row.status = "pending"
+        row.job_id = None
+        if row.cycle is not None and row.cycle.status == "running":
+            row.cycle.preparation_status = "ready"
+
+
+def _sync_requeued_target_states(profile_id, job_ids, *, filtered):
+    """Recompute both working flags for the affected targets inside this transaction."""
+    affected = db.session.query(assoc_jobs_targets.c.target_id).filter(
+        assoc_jobs_targets.c.job_id.in_(job_ids)
+    )
+    unfinished = (
+        db.session.query(assoc_jobs_targets.c.job_id)
+        .join(Jobs, Jobs.id == assoc_jobs_targets.c.job_id)
+        .filter(
+            assoc_jobs_targets.c.target_id == TargetScanStates.target_id,
+            Jobs.scanprofile_id == profile_id,
+            Jobs.finished.is_(False),
+        )
+        .exists()
+    )
+    db.session.query(TargetScanStates).filter(
+        TargetScanStates.scanprofile_id == profile_id,
+        TargetScanStates.target_id.in_(affected),
+    ).update(
+        {
+            TargetScanStates.working: unfinished,
+            TargetScanStates.requeue_required: not filtered,
+        },
+        synchronize_session=False,
+    )
+    working_profile = (
+        db.session.query(TargetScanStates.id)
+        .filter(
+            TargetScanStates.target_id == Targets.id, TargetScanStates.working.is_(True)
+        )
+        .exists()
+    )
+    db.session.query(Targets).filter(Targets.id.in_(affected)).update(
+        {Targets.working: working_profile}, synchronize_session=False
+    )
+
+
+def _retire_familyless_batch(profile_id, job_ids):
+    """Retire still-queued jobs and release their dependents in one transaction."""
+    now = utcnow_naive()
+    retired = (
         db.session.query(Jobs)
         .filter(
-            Jobs.scanprofile_id == profile.id,
+            Jobs.id.in_(job_ids),
+            Jobs.scanprofile_id == profile_id,
+            Jobs.scanprofile.has(ScanProfiles.scan_tool == "masscan"),
             Jobs.scan_family.is_(None),
             Jobs.active.is_(False),
             Jobs.finished.is_(False),
         )
-        .order_by(Jobs.job_creation.asc())
+        .update(
+            {
+                Jobs.finished: True,
+                Jobs.exported: True,
+                Jobs.job_end: now,
+                Jobs.scan_unit_count: 0,
+            },
+            synchronize_session=False,
+        )
+    )
+    if retired != len(job_ids):
+        db.session.rollback()
+        return 0
+
+    filtered_rows = (
+        db.session.query(FilteredScanTargets)
+        .options(joinedload(FilteredScanTargets.cycle))
+        .filter(FilteredScanTargets.job_id.in_(job_ids))
+        .all()
+    )
+    _restore_filtered_target_families(filtered_rows)
+    settings = (
+        db.session.query(ScanProfiles.search_query, ScanProfiles.apply_to_all)
+        .filter_by(id=profile_id)
+        .one()
+    )
+    _sync_requeued_target_states(
+        profile_id,
+        job_ids,
+        filtered=bool(settings.search_query and not settings.apply_to_all),
+    )
+    bot_ids = db.session.query(Jobs.bot_id).filter(
+        Jobs.id.in_(job_ids), Jobs.bot_id.isnot(None)
+    )
+    active_job = (
+        db.session.query(Jobs.id)
+        .filter(Jobs.bot_id == Bots.id, Jobs.active.is_(True), Jobs.finished.is_(False))
+        .exists()
+    )
+    db.session.query(Bots).filter(Bots.id.in_(bot_ids), ~active_job).update(
+        {Bots.running: False, Bots.last_seen: now}, synchronize_session=False
+    )
+    db.session.commit()
+    return retired
+
+
+def _requeue_familyless_masscan_jobs(profile_id, limit):
+    """Select the tick's work once, then release the writer between small batches."""
+    candidates = (
+        db.session.query(Jobs.id)
+        .filter(
+            Jobs.scanprofile_id == profile_id,
+            Jobs.scan_family.is_(None),
+            Jobs.active.is_(False),
+            Jobs.finished.is_(False),
+        )
+        .order_by(Jobs.job_creation, Jobs.id)
         .limit(limit)
         .all()
     )
-    if not jobs:
-        return 0
-
-    job_ids = [job.id for job in jobs]
-    for job in jobs:
-        rows = (
-            db.session.query(FilteredScanTargets)
-            .filter(FilteredScanTargets.job_id == job.id)
-            .all()
+    job_ids = [row.id for row in candidates]
+    retired = 0
+    for start in range(0, len(job_ids), FAMILYLESS_REQUEUE_BATCH_SIZE):
+        batch = job_ids[start : start + FAMILYLESS_REQUEUE_BATCH_SIZE]
+        retired += _retire_familyless_batch(profile_id, batch)
+    if retired:
+        logger.info(
+            "Requeued %s familyless Masscan jobs for profile %s", retired, profile_id
         )
-        for row in rows:
-            if row.target_kind == "fqdn":
-                families = ("ipv4", "ipv6")
-            else:
-                try:
-                    version = ipaddress.ip_address(row.target_value).version
-                except ValueError:
-                    logger.warning("Cannot infer family for filtered target %s", row.target_value)
-                    continue
-                families = ("ipv4" if version == 4 else "ipv6",)
-            original_family = families[0]
-            row.scan_family = original_family
-            row.status = "pending"
-            row.job = None
-            if row.cycle is not None:
-                row.cycle.preparation_status = "ready"
-            for family in families[1:]:
-                db.session.add(
-                    FilteredScanTargets(
-                        cycle_id=row.cycle_id,
-                        configured_target_id=row.configured_target_id,
-                        target_kind=row.target_kind,
-                        target_value=row.target_value,
-                        scan_family=family,
-                        ports=row.ports,
-                        completed_ports=row.completed_ports,
-                        status="pending",
-                    )
-                )
-        for target in job.targets:
-            state = (
-                db.session.query(TargetScanStates)
-                .filter_by(target_id=target.id, scanprofile_id=profile.id)
-                .one_or_none()
-            )
-            if state is not None:
-                state.working = False
-        if job.bot_id is not None:
-            assigned_bot = db.session.query(Bots).filter_by(id=job.bot_id).one_or_none()
-            if assigned_bot is not None:
-                assigned_bot.running = False
-                assigned_bot.last_seen = utcnow_naive()
-        job.active = False
-        job.finished = True
-        job.exported = True
-        job.job_end = utcnow_naive()
-        job.scan_unit_count = 0
-
-    db.session.flush()
-    for job in jobs:
-        for target in job.targets:
-            state = (
-                db.session.query(TargetScanStates)
-                .filter_by(target_id=target.id, scanprofile_id=profile.id)
-                .one_or_none()
-            )
-            if state is not None and not state.working:
-                has_pending = (
-                    db.session.query(Jobs.id)
-                    .join(assoc_jobs_targets, assoc_jobs_targets.c.job_id == Jobs.id)
-                    .filter(
-                        assoc_jobs_targets.c.target_id == target.id,
-                        Jobs.scanprofile_id == profile.id,
-                        Jobs.finished.is_(False),
-                    )
-                    .first()
-                    is not None
-                )
-                state.working = has_pending
-            target.working = any(item.working for item in target.scan_states)
-    logger.info(
-        "Requeued %s familyless Masscan jobs for profile %s", len(job_ids), profile.id
-    )
-    return len(job_ids)
+    return retired
 
 
 def task_sync_queued_profile_jobs():
@@ -2477,7 +2685,7 @@ def task_sync_queued_profile_jobs():
         DEFAULT_PRIORITY_RETAG_BATCH_SIZE,
     )
     profiles = (
-        db.session.query(ScanProfiles)
+        db.session.query(ScanProfiles.id, ScanProfiles.scan_tool)
         .filter(
             or_(
                 ScanProfiles.priority_retag_pending.is_(True),
@@ -2500,8 +2708,27 @@ def task_sync_queued_profile_jobs():
 
     total_synchronized = 0
     completed_profiles = 0
-    for profile in profiles:
-        _requeue_familyless_masscan_jobs(profile, batch_size)
+    for profile_id, scan_tool in profiles:
+        if scan_tool == "masscan":
+            _requeue_familyless_masscan_jobs(profile_id, batch_size)
+        # A profile may have been deleted or edited between batch commits.
+        profile = db.session.query(ScanProfiles).filter_by(id=profile_id).one_or_none()
+        if profile is None:
+            continue
+        snapshot = {
+            "priority": int(profile.priority or 0),
+            "profile_id": profile_id,
+            "batch_size": batch_size,
+            "profile_name": profile.name,
+            "scan_ports": _serialize_profile_ports(profile),
+            "scan_nses": _serialize_profile_nses(profile),
+            "nmap_additional_params": profile.nmap_additional_params,
+            "scan_tool": profile.scan_tool or "nmap",
+            "detect_protocol": int(bool(profile.detect_protocol)),
+            "filtered_profile": int(
+                bool(profile.search_query and not profile.apply_to_all)
+            ),
+        }
         updated = (
             db.session.execute(
                 text("""
@@ -2541,20 +2768,7 @@ def task_sync_queued_profile_jobs():
                              LIMIT :batch_size
                        )
                     """),
-                {
-                    "priority": int(profile.priority or 0),
-                    "profile_id": profile.id,
-                    "batch_size": batch_size,
-                    "profile_name": profile.name,
-                    "scan_ports": _serialize_profile_ports(profile),
-                    "scan_nses": _serialize_profile_nses(profile),
-                    "nmap_additional_params": profile.nmap_additional_params,
-                    "scan_tool": profile.scan_tool or "nmap",
-                    "detect_protocol": int(bool(profile.detect_protocol)),
-                    "filtered_profile": int(
-                        bool(profile.search_query and not profile.apply_to_all)
-                    ),
-                },
+                snapshot,
             ).rowcount
             or 0
         )
@@ -2570,7 +2784,7 @@ def task_sync_queued_profile_jobs():
                    AND (
                         priority != :priority
                      OR COALESCE(scanprofile_name, '') != COALESCE(:profile_name, '')
-                     OR COALESCE(scan_ports, '') != COALESCE(:scan_ports, '')
+                     OR (:filtered_profile = 0 AND COALESCE(scan_ports, '') != COALESCE(:scan_ports, ''))
                      OR COALESCE(scan_nses, '') != COALESCE(:scan_nses, '')
                      OR COALESCE(nmap_additional_params, '') != COALESCE(:nmap_additional_params, '')
                      OR COALESCE(scan_tool, 'nmap') != :scan_tool
@@ -2580,25 +2794,22 @@ def task_sync_queued_profile_jobs():
                    )
                  LIMIT 1
                 """),
-            {
-                "profile_id": profile.id,
-                "priority": int(profile.priority or 0),
-                "profile_name": profile.name,
-                "scan_ports": _serialize_profile_ports(profile),
-                "scan_nses": _serialize_profile_nses(profile),
-                "nmap_additional_params": profile.nmap_additional_params,
-                "scan_tool": profile.scan_tool or "nmap",
-                "detect_protocol": int(bool(profile.detect_protocol)),
-            },
+            snapshot,
         ).fetchone()
         if has_remaining is None:
-            profile.priority_retag_pending = False
-            completed_profiles += 1
+            completed_profiles += (
+                db.session.query(ScanProfiles)
+                .filter_by(id=profile_id)
+                .update(
+                    {ScanProfiles.priority_retag_pending: False},
+                    synchronize_session=False,
+                )
+            )
 
         db.session.commit()
         logger.info(
             "Profile sync TASK: profile %s synchronized %s queued jobs; pending=%s",
-            profile.name,
+            snapshot["profile_name"],
             updated,
             bool(has_remaining),
         )

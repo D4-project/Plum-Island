@@ -68,10 +68,10 @@ class StalledJobWatchdogTest(TestCase):
             datetime(2026, 7, 29, 10, 0, 0),
         )
 
-    def _routing_fixture(self):
+    def _routing_fixture(self, database_url="sqlite:///:memory:"):
         """Create real scheduler states in a disposable database."""
         models = importlib.import_module("app.models")
-        engine = create_engine("sqlite:///:memory:")
+        engine = create_engine(database_url)
         self.addCleanup(engine.dispose)
         models.Targets.metadata.create_all(engine)
         session = sessionmaker(bind=engine)()
@@ -907,6 +907,381 @@ class StalledJobWatchdogTest(TestCase):
         self.assertFalse(active.finished)
         self.assertEqual((active.scan_tool, active.detect_protocol), ("nmap", False))
 
+    def test_familyless_requeue_releases_sqlite_writer_between_batches(self):
+        """Another connection can claim queued work before the backlog is drained."""
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        path = Path(directory) / "jobs.db"
+        models, session, profile, _, states = self._routing_fixture(f"sqlite:///{path}")
+        with closing(sqlite3.connect(path)) as writer:
+            self.assertEqual(
+                writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
+            )
+        profile.scan_tool = "masscan"
+        profile.priority_retag_pending = True
+        cap = self.scheduler.FAMILYLESS_REQUEUE_BATCH_SIZE
+        jobs = [
+            models.Jobs(
+                uid=str(uuid.uuid4()),
+                job="example.org",
+                scanprofile=profile,
+                targets=[states[0].target],
+            )
+            for _ in range(cap + 2)
+        ]
+        session.add_all(jobs)
+        session.commit()
+        claimed_id, pending_id = jobs[-2].id, jobs[-1].id
+        retire = self.scheduler._retire_familyless_batch
+        batch_sizes = []
+
+        def retire_with_competing_writer(profile_id, batch):
+            count = retire(profile_id, batch)
+            batch_sizes.append(count)
+            if len(batch_sizes) == 1:
+                with closing(sqlite3.connect(path, timeout=0)) as writer:
+                    self.assertEqual(
+                        writer.execute(
+                            "SELECT COUNT(*) FROM jobs WHERE finished"
+                        ).fetchone(),
+                        (cap,),
+                    )
+                    self.assertEqual(
+                        writer.execute(
+                            "UPDATE jobs SET active=1 WHERE id=? AND finished=0",
+                            (claimed_id,),
+                        ).rowcount,
+                        1,
+                    )
+                    writer.commit()
+            return count
+
+        with mock.patch.object(self.scheduler.db, "session", session):
+            with mock.patch.object(
+                self.scheduler,
+                "_retire_familyless_batch",
+                side_effect=retire_with_competing_writer,
+            ):
+                self.scheduler.task_sync_queued_profile_jobs()
+            self.assertEqual(batch_sizes, [cap, 0])
+            self.assertTrue(profile.priority_retag_pending)
+            self.assertFalse(session.get(models.Jobs, pending_id).finished)
+            self.scheduler.task_sync_queued_profile_jobs()
+            self.assertTrue(session.get(models.Jobs, pending_id).finished)
+            self.assertTrue(session.get(models.Jobs, claimed_id).active)
+            self.assertFalse(session.get(models.Jobs, claimed_id).finished)
+            self.assertTrue(states[0].working)
+            self.assertTrue(states[0].target.working)
+            self.assertFalse(profile.priority_retag_pending)
+
+    def test_retired_slices_survive_partial_receipt_and_restart(self):
+        """One late /24 report cannot complete a /20 with retired siblings."""
+        apis = importlib.import_module("app.apis")
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        models, session, profile, cycle, states = self._routing_fixture(
+            f"sqlite:///{directory}/jobs.db"
+        )
+        state = states[0]
+        state.target.value = "192.0.0.0/20"
+        state.target.is_ip_cidr = True
+        for other in states[1:]:
+            other.target.active = False
+        profile.current_cycle_id = cycle.id
+        bot = models.Bots(
+            uid="test",
+            ip="192.0.2.1",
+            country="ZZ",
+            device_model="fixture",
+            system_version="test",
+            agent_version="test",
+            has_masscan=True,
+            masscan_ipv4=True,
+        )
+        session.add(bot)
+        with mock.patch.object(self.scheduler.db, "session", session):
+            self.scheduler._stage_jobs_for_profile(
+                profile, [state], "80", "", cycle, max_jobs=16
+            )
+            session.commit()
+            original = session.query(models.Jobs).order_by(models.Jobs.id).all()
+            self.assertEqual(len(original), 16)
+            ranges = {job.job for job in original}
+            claimed_id = original[8].id
+            profile.scan_tool = "masscan"
+            profile.priority_retag_pending = True
+            session.commit()
+            retire = self.scheduler._retire_familyless_batch
+            session_factory = sessionmaker(bind=session.get_bind())
+            bot_id = bot.id
+
+            def race(profile_id, batch):
+                count = retire(profile_id, batch)
+                if original[0].id in batch:
+                    with (
+                        session_factory() as agent,
+                        mock.patch.object(self.scheduler.db, "session", agent),
+                    ):
+                        self.assertTrue(
+                            apis._claim_job_for_bot(
+                                claimed_id,
+                                agent.get(models.Bots, bot_id),
+                                self.scheduler.utcnow_naive(),
+                            )
+                        )
+                        agent.commit()
+                return count
+
+            with mock.patch.object(
+                self.scheduler, "_retire_familyless_batch", side_effect=race
+            ):
+                self.scheduler.task_sync_queued_profile_jobs()
+            self.scheduler.task_sync_queued_profile_jobs()
+            self.assertEqual(
+                session.query(models.Jobs).filter_by(finished=True).count(), 15
+            )
+            state_id, profile_id, cycle_id = state.id, profile.id, cycle.id
+        session.close()
+        with (
+            session_factory() as again,
+            mock.patch.object(self.scheduler.db, "session", again),
+        ):
+            state = again.get(models.TargetScanStates, state_id)
+            profile = again.get(models.ScanProfiles, profile_id)
+            cycle = again.get(models.ScanProfileCycles, cycle_id)
+            self.assertTrue(state.requeue_required)
+            partial = again.get(models.Jobs, claimed_id)
+            self.assertTrue(
+                apis.claim_completed_job(
+                    again, partial, self.scheduler.utcnow_naive(), 0
+                )
+            )
+            apis._sync_completed_job_targets(again, partial)
+            self.scheduler.reconcile_scanprofile_cycle(
+                profile_id, cycle, prune_history=False
+            )
+            again.commit()
+            self.assertEqual(cycle.status, "running")
+            self.assertIsNone(state.last_scan)
+            self.assertIsNone(state.target.last_scan)
+            due = self.scheduler._load_due_states_for_profile(
+                profile,
+                self.scheduler.utcnow_naive(),
+                512,
+                cycle.max_target_id,
+                cycle.started_at,
+            )
+            self.assertEqual([item.id for item in due], [state_id])
+            self.scheduler._stage_jobs_for_profile(
+                profile, due, "80", "", cycle, max_jobs=16
+            )
+            again.commit()
+            replacements = (
+                again.query(models.Jobs)
+                .filter_by(scan_tool="masscan", scan_family="ipv4")
+                .all()
+            )
+            self.assertEqual(len(replacements), 16)
+            self.assertEqual({job.job for job in replacements}, ranges)
+            self.assertFalse(state.requeue_required)
+            for job in replacements:
+                job.finished = True
+                again.flush()
+                apis._sync_completed_job_targets(again, job)
+            self.scheduler.reconcile_scanprofile_cycle(
+                profile_id, cycle, prune_history=False
+            )
+            self.assertEqual(cycle.status, "finished")
+            self.assertIsNotNone(state.last_scan)
+
+    def test_profile_deleted_between_batches_does_not_skip_other_profiles(self):
+        """Deleting one profile during reconciliation leaves the next runnable."""
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        models, session, profile, _, _ = self._routing_fixture(
+            f"sqlite:///{directory}/jobs.db"
+        )
+        profile.scan_tool = "masscan"
+        profile.priority = 4
+        profile.priority_retag_pending = True
+        other = models.ScanProfiles(
+            name="Next", priority=3, priority_retag_pending=True
+        )
+        other_job = models.Jobs(uid="other", job="example.org", scanprofile=other)
+        session.add(other_job)
+        session.add_all(
+            [
+                models.Jobs(uid=f"old-{i}", job="example.org", scanprofile=profile)
+                for i in range(10)
+            ]
+        )
+        session.commit()
+        retire = self.scheduler._retire_familyless_batch
+        factory = sessionmaker(bind=session.get_bind())
+
+        def delete_after_first(profile_id, batch):
+            count = retire(profile_id, batch)
+            if count:
+                with factory() as admin:
+                    admin.delete(admin.get(models.ScanProfiles, profile_id))
+                    admin.commit()
+            return count
+
+        with (
+            mock.patch.object(self.scheduler.db, "session", session),
+            mock.patch.object(
+                self.scheduler,
+                "_retire_familyless_batch",
+                side_effect=delete_after_first,
+            ),
+        ):
+            self.scheduler.task_sync_queued_profile_jobs()
+        self.assertEqual(other_job.priority, 3)
+        self.assertFalse(other.priority_retag_pending)
+
+    def test_familyless_requeue_restores_filtered_work_and_preserves_other_profile(
+        self,
+    ):
+        """A requeued target stays busy while another profile is working on it."""
+        models, session, profile, cycle, states = self._routing_fixture()
+        profile.scan_tool = "masscan"
+        profile.priority_retag_pending = True
+        profile.apply_to_all = False
+        profile.search_query = "port:80"
+        profile.filter_revision = cycle.filter_revision = 1
+        cycle.preparation_status = "queued"
+        profile.current_cycle_id = cycle.id
+        other_profile = models.ScanProfiles(name="Other", scan_cycle_minutes=60)
+        target = states[2].target
+        other_state = models.TargetScanStates(
+            target=target, scanprofile=other_profile, working=True
+        )
+        job = models.Jobs(
+            uid=str(uuid.uuid4()),
+            job=target.value,
+            scanprofile=profile,
+            targets=[target],
+            scan_tool="masscan",
+        )
+        job.scanprofile_cycle = cycle
+        row = models.FilteredScanTargets(
+            cycle=cycle,
+            configured_target=target,
+            target_kind="fqdn",
+            target_value=target.value,
+            ports="80,443",
+            completed_ports="80",
+            status="queued",
+            job=job,
+        )
+        states[2].working = target.working = True
+        session.add_all([row, other_state])
+        session.commit()
+        with mock.patch.object(self.scheduler.db, "session", session):
+            self.scheduler.task_sync_queued_profile_jobs()
+            self.scheduler.task_sync_queued_profile_jobs()
+        rows = (
+            session.query(models.FilteredScanTargets)
+            .order_by(models.FilteredScanTargets.scan_family)
+            .all()
+        )
+        self.assertEqual(
+            [
+                (r.scan_family, r.job_id, r.status, r.ports, r.completed_ports)
+                for r in rows
+            ],
+            [(family, None, "pending", "80,443", "80") for family in ("ipv4", "ipv6")],
+        )
+        self.assertEqual(cycle.preparation_status, "ready")
+        self.assertFalse(states[2].working)
+        self.assertTrue(other_state.working)
+        self.assertTrue(target.working)
+
+        with (
+            mock.patch.object(self.scheduler.db, "session", session),
+            mock.patch.object(self.scheduler, "FilteredWorkStore") as store,
+            mock.patch.object(
+                self.scheduler, "_available_masscan_families"
+            ) as families,
+        ):
+            store.return_value.iter_groups.return_value = []
+            store.return_value.empty.return_value = True
+            families.return_value = ("ipv4",)
+            self.assertEqual(
+                self.scheduler._stage_filtered_jobs(profile, cycle, "", 8), 1
+            )
+            self.scheduler.reconcile_scanprofile_cycle(
+                profile.id, cycle, prune_history=False
+            )
+            self.assertEqual(
+                (cycle.status, cycle.preparation_status), ("running", "ready")
+            )
+            families.return_value = ("ipv4", "ipv6")
+            self.assertEqual(
+                self.scheduler._stage_filtered_jobs(profile, cycle, "", 8), 1
+            )
+            self.assertEqual(
+                self.scheduler._stage_filtered_jobs(profile, cycle, "", 8), 0
+            )
+            for row in rows:
+                self.assertEqual(row.status, "queued")
+                self.assertEqual(row.job.scan_family, row.scan_family)
+                self.assertEqual(row.job.job, target.value)
+                self.assertEqual(row.job.scan_ports, row.ports)
+                row.job.finished = True
+                row.status = "completed"
+            self.scheduler.reconcile_scanprofile_cycle(
+                profile.id, cycle, prune_history=False
+            )
+            self.assertEqual(
+                (cycle.status, cycle.completed_target_count, cycle.target_count),
+                ("finished", 2, 2),
+            )
+
+    def test_filtered_kvrocks_replay_adopts_matching_sql_work(self):
+        """A target restored in both stores must reference one executable job."""
+        models, session, profile, cycle, states = self._routing_fixture()
+        profile.apply_to_all = False
+        profile.search_query = "port:80"
+        profile.filter_revision = cycle.filter_revision = 1
+        cycle.preparation_status = "ready"
+        target = states[2].target
+        old = models.FilteredScanTargets(
+            cycle=cycle,
+            configured_target=target,
+            target_kind="fqdn",
+            target_value=target.value,
+            ports="80",
+        )
+        session.add(old)
+        session.commit()
+        member = json.dumps(
+            {
+                "target_id": target.id,
+                "value": target.value,
+                "kind": "fqdn",
+                "family": None,
+            }
+        )
+        with (
+            mock.patch.object(self.scheduler.db, "session", session),
+            mock.patch.object(self.scheduler, "FilteredWorkStore") as store,
+        ):
+            store.return_value.iter_groups.return_value = [
+                ("g", {"ports": "80", "kind": "fqdn", "family": None})
+            ]
+            store.return_value.peek.side_effect = [[member], [], [member], []]
+            store.return_value.empty.return_value = True
+            for expected in [1, 0]:
+                self.assertEqual(
+                    self.scheduler._stage_filtered_jobs(profile, cycle, "", 2), expected
+                )
+        self.assertEqual(session.query(models.Jobs).one().id, old.job_id)
+        self.assertEqual(old.status, "queued")
+
     def test_due_state_query_applies_cycle_target_boundary(self):
         """Targets above current cycle high-water mark remain for next cycle."""
         session = mock.Mock()
@@ -927,8 +1302,8 @@ class StalledJobWatchdogTest(TestCase):
             )
 
         self.assertEqual(states, [])
-        self.assertEqual(session.execute.call_count, 2)
-        never_scanned_call, expired_call = session.execute.call_args_list
+        self.assertEqual(session.execute.call_count, 3)
+        requeue_call, never_scanned_call, expired_call = session.execute.call_args_list
         never_scanned_sql, never_scanned_params = never_scanned_call.args
         expired_sql, expired_params = expired_call.args
         self.assertIn("t.id <= :max_target_id", str(never_scanned_sql))
@@ -952,8 +1327,10 @@ class StalledJobWatchdogTest(TestCase):
                     target_id INTEGER NOT NULL,
                     scanprofile_id INTEGER NOT NULL,
                     working BOOLEAN DEFAULT 0,
+                    requeue_required BOOLEAN NOT NULL DEFAULT 0,
                     last_scan DATETIME
                 );
+                CREATE INDEX idx_target_state_requeue ON target_scan_states(requeue_required, scanprofile_id, working, target_id) WHERE requeue_required = 1;
                 CREATE INDEX idx_target_scan_states_due
                     ON target_scan_states(
                         scanprofile_id,
@@ -962,6 +1339,11 @@ class StalledJobWatchdogTest(TestCase):
                         target_id
                     );
                 """)
+            query, params = requeue_call.args
+            requeue_plan = connection.execute(
+                f"EXPLAIN QUERY PLAN {query}", params
+            ).fetchall()
+            self.assertIn("idx_target_state_requeue", str(requeue_plan))
             for sql_clause, params in (
                 (never_scanned_sql, never_scanned_params),
                 (expired_sql, expired_params),

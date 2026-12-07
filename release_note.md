@@ -1,5 +1,11 @@
 # Unreleased
 
+- Release the SQLite writer between small batches when reconciling legacy Masscan
+  jobs. A late report for one retired job’s sibling leaves the target due for a
+  full replacement pass. Profile deletion between batches leaves other profiles
+  eligible for synchronization. Filtered cycles retain their pending SQL work
+  until it is queued. SQLite installations need migration 41.
+
 - Match WatchGuard and Fireware certificate common names through the dedicated
   subject/issuer CN fields, including `Fireware web CA`.
 - Fix common-name certificate criteria for FortiGate, Check Point, FileZilla,

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import os
+import runpy
 import shlex
 import shutil
 import sqlite3
@@ -47,6 +48,47 @@ class UpdateSqlTest(unittest.TestCase):
             INSERT INTO targets (value) VALUES ('192.0.2.1'), ('example.org');
             INSERT INTO scanprofiles (name) VALUES ('daily');
         """)
+
+    def test_requeue_migration_preserves_existing_history_and_is_repeatable(self):
+        """Upgrade a pre-41 state and retain an in-flight recovery on a re-run."""
+        script = next(update_sql.MIGRATIONS.glob("41_*.py"))
+        migrate = runpy.run_path(str(script))["migrate"]
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.executescript("""
+                CREATE TABLE target_scan_states(scanprofile_id, target_id, working, last_scan);
+                CREATE TABLE filtered_scan_targets(job_id);
+                INSERT INTO target_scan_states VALUES (1, 2, 1, '2026-01-03');
+            """)
+            migrate(connection)
+            self.assertEqual(
+                connection.execute("SELECT * FROM target_scan_states").fetchone(),
+                (1, 2, 1, "2026-01-03", 0),
+            )
+            connection.execute("UPDATE target_scan_states SET requeue_required=1")
+            migrate(connection)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT requeue_required FROM target_scan_states"
+                ).fetchone(),
+                (1,),
+            )
+            self.assertIn(
+                "idx_target_state_requeue",
+                str(
+                    connection.execute(
+                        "EXPLAIN QUERY PLAN SELECT target_id FROM target_scan_states "
+                        "WHERE requeue_required=1 AND scanprofile_id=1 AND working=0"
+                    ).fetchall()
+                ),
+            )
+            self.assertIn(
+                "idx_filtered_scan_targets_job",
+                str(
+                    connection.execute(
+                        "EXPLAIN QUERY PLAN SELECT * FROM filtered_scan_targets WHERE job_id=1"
+                    ).fetchall()
+                ),
+            )
 
     def update(self):
         """Run the two migrations represented by this historical fixture."""

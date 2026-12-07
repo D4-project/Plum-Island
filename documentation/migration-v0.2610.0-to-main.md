@@ -384,3 +384,21 @@ On MySQL, add the column before restarting the updated Island:
 ```sql
 ALTER TABLE bots ADD COLUMN tool_versions JSON NULL;
 ```
+
+
+## Queued job recovery
+
+Stop the controller and run `./updisland.sh` before restarting. SQLite migration
+41 adds a target/profile flag for work that needs regeneration and indexes the
+recovery lookups. Existing targets start with the flag cleared. Existing scan
+timestamps and finished cycles are preserved.
+
+For an existing MySQL installation apply these schema changes before restarting.
+
+```sql
+ALTER TABLE target_scan_states ADD COLUMN requeue_required BOOLEAN NOT NULL DEFAULT 0;
+CREATE INDEX idx_target_state_requeue ON target_scan_states(requeue_required, scanprofile_id, working, target_id);
+```
+
+Check `SHOW INDEX FROM filtered_scan_targets`. If no index begins with `job_id`,
+add one with `CREATE INDEX idx_filtered_scan_targets_job ON filtered_scan_targets(job_id)`.
