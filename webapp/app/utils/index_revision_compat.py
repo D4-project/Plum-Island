@@ -13,6 +13,15 @@ TRIMMED_VALUE_REVISION = (
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Web server name validation runs only when authoring rules. Existing
+    # rule evaluation, frozen inputs and document coverage are identical.
+    (
+        "57384ed5e562e0af583d74cdc2cbd674a11f283ce9a6f431348e2a4dbb8a1907"
+        "a8a6f31cf2207a5b4956820e0130c57a4c489d747a38808a12758ea0c9effdfc"
+    ): (
+        "c7f71270c04631abe0364e6994b0dc1ab94602780f4209162d41d84d4bcedfd5b3"
+        "52305c66e21f2bf5de7fc2e10e13d3727fb32022abb9786ebb279ce550da84"
+    ),
     # Separate the document writer and criterion matching without changing
     # index writes, parser output, or published coverage.
     (

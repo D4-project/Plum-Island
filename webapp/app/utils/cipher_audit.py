@@ -46,32 +46,3 @@ def cipher_audit_display(script):
         "summary": [(key, summary[key]) for key in SUMMARY_FIELDS if key in summary],
         "details": details,
     }
-
-
-def port_pqc_result(port):
-    """Return a conclusive audit, TLS with an inconclusive audit, or no evidence."""
-    observed = None
-    for script in port.get("scripts") or ():
-        if not isinstance(script, dict) or script.get("id") not in AUDIT_IDS:
-            continue
-        fields = {key: script.get(key) for key in SUMMARY_FIELDS}
-        if (
-            fields["Post-Quantum Cryptography"] is None
-            or fields["tls_supported"] is None
-        ):
-            output = script.get("output")
-            archived, _ = _read_text(output if isinstance(output, str) else "")
-            fields = {
-                key: archived.get(key) if value is None else value
-                for key, value in fields.items()
-            }
-        verdict = str(fields["Post-Quantum Cryptography"]).strip().lower()
-        if verdict == "true":
-            return "confirmed"
-        if verdict == "false":
-            observed = "negative"
-        elif not observed and str(fields["tls_supported"]).strip().upper().startswith(
-            ("TLS", "SSL")
-        ):
-            observed = "unknown"
-    return observed

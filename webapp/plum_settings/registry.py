@@ -282,9 +282,9 @@ SECTIONS = (
             ),
             Setting(
                 "STATS_REFRESH_TIME",
-                "Nightly detection statistics (UTC)",
+                "Nightly statistics (UTC)",
                 "02:00",
-                "Time to start calculating the last 30 days of web server and TLS statistics (HH:MM, UTC).",
+                "Time to refresh Overview inventory totals and the 30-day Detections charts (HH:MM, UTC).",
                 kind="time",
             ),
             Setting(

@@ -28,26 +28,43 @@ controls the Location card in the IP detail **Informations** tab. Restart
 **Plum-Island** after changing it. See [network requirements](network.md#browser-and-scanner-traffic)
 for the browser’s tile requests.
 
-## Nightly detection statistics
+## Nightly statistics
 
-Under **Scanning and scheduling**, set **Nightly detection statistics (UTC)**
+Under **Scanning and scheduling**, set **Nightly statistics (UTC)**
 (`STATS_REFRESH_TIME`, default `02:00`) to the desired 24-hour time.
-Restart Plum-Island to apply a schedule change. At that time the scheduler processes
+Restart Plum-Island to apply a schedule change. At that time the scheduler publishes the Overview inventory, then processes
 observations last seen in the preceding 30 days, yielding between batches
 during search and ingestion. Administrators can also click **Calculate now** next
-to the schedule to queue both charts immediately, including the first snapshot.
+to the schedule to queue both tabs immediately, including their first snapshots.
 The controller wakes its scheduler immediately. A separate scheduler process
 picks up the request on its next index supervision tick. Repeated clicks share a
 queued or running calculation. This action preserves unsaved settings and the
-nightly schedule. Results appear in **Stats → Detections** when ready.
+nightly schedule. Each tab shows its own last successful update. Before its first update,
+the tab displays the scheduled time. Opening either tab only reads its cache.
+
+**Stats → Overview** shows all configured targets, host capacity, distinct configured
+profile ports and the two Kvrocks inventory counts. These totals cover the full
+inventory for every period and tool selection. Overview is available as soon as its
+calculation finishes, even while the detection charts are still being built.
 
 **Stats → Detections** reads a small, atomically replaced file in the controller's
 index state directory. Both charts count each distinct pair of open TCP port
 number and IP address once in the window. The web chart uses the latest server identified
 by a matching Antibodies rule and groups less common or unidentified servers under
-**Other**. The TLS chart uses the latest conclusive post-quantum audit. An ordinary
-TLS observation keeps its endpoint in **Unknown** if the window contains no
-conclusive audit. The window and last successful refresh time are visible in the tab.
+**Other**. Detections uses only Kvrocks. Within the 30-day window, the TLS total
+is the number of distinct TCP port/IP pairs tagged `proto:tls` or `proto:pqc_ready`.
+**PQC ready** counts a pair when any observation in the window has `proto:pqc_ready`.
+**TLS only** counts the remaining pairs with `proto:tls`. This expresses observed
+tag coverage. The chart does not read or interpret cipher audits.
+For older tagged scans without a per-port summary, the worker uses a single
+indexed TCP port/IP pair. Its original open/closed state is unavailable. Records
+with ambiguous port identity are counted as incomplete. Both tabs display their
+last successful update. Each Detections chart has a **CSV** button to download
+its categories, port counts and percentage shares for the displayed window.
+The controller limits web server product names to 25 characters when saving or
+importing a rule. Existing longer names appear abbreviated in the chart and its
+CSV. Products are counted by their full name. A numeric suffix distinguishes
+abbreviations that would otherwise be identical.
 
 ## Cards and field help
 

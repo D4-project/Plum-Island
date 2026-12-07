@@ -1,6 +1,7 @@
 """Nightly, port-scoped detection statistics. HTTP readers only open the snapshot."""
 
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from ipaddress import ip_address
 import json
@@ -9,7 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from app.utils.cipher_audit import AUDIT_IDS, port_pqc_result
+from plum_antibodies import MAX_WEB_SERVER_NAME_LENGTH
+
 from app.utils.index_generations import (
     ACTIVE,
     CONTROL,
@@ -19,26 +21,34 @@ from app.utils.index_generations import (
 )
 
 WINDOW = 30 * 86400
-BATCH = 128
-CACHE_FILE = "detection-stats-tcp.json"
+BATCH = 512
+CACHE_FILE = "detection-stats-tcp-tags-v2.json"
+OVERVIEW_FILE = "stats-overview.json"
 REFRESH_REQUEST = "detection-stats.requested"
 REFRESH_LOCK = "detection-stats.lock"
 WEB_COLORS = ("#74adab", "#8ba6d1", "#d4ac80", "#a297ca", "#86b692", "#d696a3")
 NEUTRAL = "#98a4b0"
-TLS_LABELS = {
-    "confirmed": ("Post-quantum confirmed", "#74adab"),
-    "negative": ("Tested negative", "#d4ac80"),
-    "unknown": ("Unknown", NEUTRAL),
-}
+CHART_TAGS = ("proto:http", "type:webserver", "proto:tls", "proto:pqc_ready")
 
 
-def read_snapshot(directory):
-    """Read the last successfully published charts, including after a restart."""
+def read_snapshot(directory, filename=CACHE_FILE):
+    """Read a published statistics snapshot, including after a restart."""
     try:
-        with (directory / CACHE_FILE).open(encoding="utf-8") as handle:
-            return json.load(handle)
+        with (directory / filename).open(encoding="utf-8") as handle:
+            snapshot = json.load(handle)
     except FileNotFoundError:
         return None
+    if filename == CACHE_FILE:
+        _shorten_web_labels(snapshot["web"])
+    return snapshot
+
+
+def publish_snapshot(directory, filename, snapshot):
+    """Readers see either the previous complete file or the new one."""
+    with TemporaryDirectory(dir=directory) as work:
+        candidate = Path(work) / filename
+        candidate.write_text(json.dumps(snapshot), encoding="utf-8")
+        candidate.replace(directory / filename)
 
 
 def request_snapshot(directory):
@@ -85,6 +95,25 @@ def _chart(rows):
     return {"total": total, "slices": slices}
 
 
+def _shorten_web_labels(chart):
+    """Keep legacy labels short and distinct after counting by full product name."""
+    limit = MAX_WEB_SERVER_NAME_LENGTH
+    slices = chart["slices"]
+    used = {row["label"] for row in slices if len(row["label"]) <= limit}
+    for row in slices:
+        name = row["label"]
+        if len(name) <= limit:
+            continue
+        short = name[: limit - 1] + "…"
+        number = 1
+        while short in used:
+            number += 1
+            suffix = f"…{number}"
+            short = name[: limit - len(suffix)] + suffix
+        row["label"] = short
+        used.add(short)
+
+
 class DetectionCounts:
     """Consume newest first. A less informative scan can establish membership only."""
 
@@ -102,8 +131,8 @@ class DetectionCounts:
                 other_products.update(products)
         self.unambiguous = set().union(*self.web_products.values()) - other_products
 
-    def observe(self, endpoint, tags, contributions, audit):
-        """Retain the latest informative evidence for each observed open endpoint."""
+    def observe(self, endpoint, tags, contributions):
+        """Keep the newest web product and whether the endpoint ever had a PQC tag."""
         if "proto:http" in tags or "type:webserver" in tags:
             if self.web.setdefault(endpoint, None) is None and "type:webserver" in tags:
                 products = {
@@ -120,12 +149,10 @@ class DetectionCounts:
                     self.web[endpoint] = (
                         next(iter(products)) if len(products) == 1 else "Other"
                     )
-        if audit or "proto:tls" in tags or "proto:pqc_ready" in tags:
-            if self.tls.setdefault(endpoint, None) is None:
-                if audit in ("confirmed", "negative"):
-                    self.tls[endpoint] = audit
-                elif "proto:pqc_ready" in tags:
-                    self.tls[endpoint] = "confirmed"
+        if "proto:pqc_ready" in tags:
+            self.tls[endpoint] = True
+        elif "proto:tls" in tags:
+            self.tls.setdefault(endpoint, False)
 
     def snapshot(self, end, missing):
         """Keep long tails bounded and include every endpoint in its denominator."""
@@ -142,147 +169,113 @@ class DetectionCounts:
         web.append(
             ("Other", len(self.web) - sum(count for _, count, _ in web), NEUTRAL)
         )
-        tls = Counter(value or "unknown" for value in self.tls.values())
+        web_chart = _chart(web)
+        _shorten_web_labels(web_chart)
+        pqc_ready = sum(self.tls.values())
         return {
             "start": _utc(end - WINDOW),
             "end": _utc(end),
             "published": _utc(time.time()),
-            "web": _chart(web),
+            "web": web_chart,
             "tls": _chart(
-                [(label, tls[key], color) for key, (label, color) in TLS_LABELS.items()]
+                [
+                    ("TLS only", len(self.tls) - pqc_ready, NEUTRAL),
+                    ("PQC ready", pqc_ready, "#74adab"),
+                ]
             ),
             "missing_sources": missing,
         }
 
 
-def _fetch_ports(index, uids, script_fields):
-    """Fetch only port metadata. Large text is requested separately for old audits."""
+def _matching_tags(client, uids):
+    """Use the reverse tag indexes so unrelated scans need no document reads."""
+    pipe = client.pipeline(transaction=False)
+    for tag in CHART_TAGS:
+        pipe.smismember(f"tag:{tag}", uids)
+    matches = {}
+    for tag, membership in zip(CHART_TAGS, pipe.execute()):
+        for uid, present in zip(uids, membership):
+            if present:
+                matches.setdefault(uid, set()).add(tag)
+    return matches
+
+
+def _legacy_endpoints(client, uids):
+    """Older tagged observations can identify their endpoint via the transport index."""
     if not uids:
         return {}
-    fields = [
-        "id",
-        "body.ports.portid",
-        "body.ports.protocol",
-        "body.ports.state.state",
-        *(f"body.ports.scripts.{field}" for field in script_fields),
-    ]
-    page = index.get_documents({"ids": uids, "limit": len(uids), "fields": fields})
-    result = {}
-    for item in page.results:
-        source = dict(item)
-        ports = (source.get("body") or {}).get("ports") or []
-        if len(ports) == 1 and isinstance(ports[0], dict):
-            result[source["id"]] = ports[0]
-    return result
-
-
-def _legacy_ports(index, uids):
-    ports = _fetch_ports(
-        index, uids, ["id", "Post-Quantum Cryptography", "tls_supported"]
-    )
-    text_needed = [
-        uid
-        for uid, port in ports.items()
-        if port.get("protocol") == "tcp"
-        and any(
-            script.get("id") in AUDIT_IDS
-            and (
-                script.get("Post-Quantum Cryptography") is None
-                or script.get("tls_supported") is None
-            )
-            for script in port.get("scripts") or ()
-            if isinstance(script, dict)
-        )
-    ]
-    if text_needed:
-        ports.update(
-            _fetch_ports(
-                index,
-                text_needed,
-                ["id", "output", "Post-Quantum Cryptography", "tls_supported"],
-            )
-        )
-    return ports
-
-
-def _open_tcp_port(summary, archived):
-    """Read the open TCP port and audit from a compact or historical record."""
-    if archived is not None:
-        if (
-            archived.get("protocol") != "tcp"
-            or (archived.get("state") or {}).get("state") != "open"
-        ):
-            return None
-        number = archived.get("portid")
-        audit = port_pqc_result(archived)
-    elif summary.get("protocol") == "tcp" and summary.get(
-        "open", summary.get("open_tcp_port")
-    ):
-        number, audit = summary["port"], summary.get("pqc")
-    else:
-        return None
-    if str(number).isascii() and str(number).isdecimal() and 1 <= int(number) <= 65535:
-        return int(number), audit
-    return None
-
-
-def _page_metadata(client, uids):
     pipe = client.pipeline(transaction=False)
-    pipe.mget(*(f"uid:{uid}" for uid in uids))
-    pipe.mget(*(f"scan_port:{uid}" for uid in uids))
-    pipe.smismember("engine:masscan", uids)
-    pipe.smismember("nodata:true", uids)
-    ips, summaries, masscan, nodata = pipe.execute()
-    summaries = [json.loads(value) if value else {} for value in summaries]
-    # Historical single-port Masscan and nodata TCP records have no NSE audit.
-    legacy = [
-        uid
-        for uid, summary, mass, empty in zip(uids, summaries, masscan, nodata)
-        if "pqc" not in summary
-        and summary.get("protocol") in (None, "tcp")
-        and not ((mass or empty) and summary.get("protocol") == "tcp")
-    ]
-    return zip(uids, ips, summaries), legacy
+    for uid in uids:
+        pipe.smembers(f"port_protocols:{uid}")
+    endpoints = {}
+    for uid, pairs in zip(uids, pipe.execute()):
+        if len(pairs) == 1:
+            protocol, _, number = next(iter(pairs)).partition("/")
+            endpoints[uid] = {"protocol": protocol, "open_tcp_port": number}
+    return endpoints
 
 
-def _port_observations(client, index, uids):
-    records, legacy = _page_metadata(client, uids)
-    archived = _legacy_ports(index, legacy)
+def _tagged_endpoints(client, selected):
+    """Resolve the port/IP for each tagged UID, preserving chronological order."""
+    pipe = client.pipeline(transaction=False)
+    pipe.mget(*(f"uid:{uid}" for uid in selected))
+    pipe.mget(*(f"scan_port:{uid}" for uid in selected))
+    ips, encoded = pipe.execute()
+    legacy = [uid for uid, value in zip(selected, encoded) if not value]
+    recovered = _legacy_endpoints(client, legacy)
+
+    missing = 0
     observations = []
-    for uid, ip, summary in records:
-        port = _open_tcp_port(summary, archived.get(uid))
-        if ip and port:
-            number, audit = port
-            try:
-                address = str(ip_address(ip.strip()))
-            except ValueError:
-                continue
-            endpoint = (number, address)
-            observations.append((uid, endpoint, audit, summary.get("tags")))
-    return observations, len(legacy) - len(archived)
-
-
-def _add_page(counts, client, index, uids):
-    observations, missing = _port_observations(client, index, uids)
-    pipe = client.pipeline(transaction=False)
-    for uid, _, _, tags in observations:
-        if tags is None:
-            # Raw fallback above admits only single-port documents.
-            pipe.smembers(f"tags:{uid}")
-    legacy_tags = iter(pipe.execute() if pipe.command_stack else ())
-    tag_sets = [
-        tags if tags is not None else next(legacy_tags)
-        for _, _, _, tags in observations
-    ]
-    for (uid, _, _, _), tags in zip(observations, tag_sets):
-        if "type:webserver" in tags:
-            pipe.get(f"contributions:{uid}")
-    proofs = iter(pipe.execute() if pipe.command_stack else ())
-    for (_, endpoint, audit, _), tags in zip(observations, tag_sets):
-        contributions = (
-            json.loads(next(proofs) or "{}") if "type:webserver" in tags else {}
+    for uid, ip, value in zip(selected, ips, encoded):
+        summary = json.loads(value) if value else recovered.get(uid)
+        if not summary or not ip:
+            missing += 1
+            continue
+        if summary.get("protocol") != "tcp" or summary.get("open") is False:
+            continue
+        number = summary.get(
+            "open_tcp_port", summary.get("port") if summary.get("open") else None
         )
-        counts.observe(endpoint, tags, contributions, audit)
+        if number is None:
+            continue
+        try:
+            number = int(number)
+            address = str(ip_address(ip.strip()))
+        except (ValueError, TypeError):
+            missing += 1
+            continue
+        if not 1 <= number <= 65535:
+            missing += 1
+            continue
+        observations.append((uid, (number, address), summary.get("tags")))
+    return observations, missing
+
+
+def _add_page(counts, client, uids):
+    matches = _matching_tags(client, uids)
+    if not matches:
+        return 0
+    observations, missing = _tagged_endpoints(
+        client, [uid for uid in uids if uid in matches]
+    )
+    pipe = client.pipeline(transaction=False)
+    products_needed = set()
+    for uid, endpoint, port_tags in observations:
+        if "type:webserver" in matches[uid] and counts.web.get(endpoint) is None:
+            products_needed.add(uid)
+            pipe.get(f"contributions:{uid}")
+            if port_tags is None:
+                pipe.smembers(f"tags:{uid}")
+
+    proofs = iter(pipe.execute() if products_needed else ())
+    for uid, endpoint, port_tags in observations:
+        tags = matches[uid]
+        contributions = {}
+        if uid in products_needed:
+            contributions = json.loads(next(proofs) or "{}")
+            products = port_tags if port_tags is not None else next(proofs)
+            tags.update(tag for tag in products if tag.startswith("product:"))
+        counts.observe(endpoint, tags, contributions)
     return missing
 
 
@@ -319,36 +312,40 @@ def _foreground_busy(raw):
     return any(pipe.execute())
 
 
-def refresh_snapshot(raw, index, directory, stopping, *, requested_only=False):
-    """Let either trigger claim a pending request and publish one complete snapshot."""
+@contextmanager
+def statistics_refresh(directory, requested_only):
+    """Claim one nightly or manual run for both cached tabs."""
     with file_lock(directory / REFRESH_LOCK, blocking=False):
         try:
             (directory / REFRESH_REQUEST).unlink()
         except FileNotFoundError:
             if requested_only:
+                yield False
                 return
-        end = int(time.time())
-        generation = raw.get(ACTIVE) or ""
-        published = read_json(raw, "published") or read_json(raw, "desired") or {}
-        counts = DetectionCounts(published.get("rules", {}))
-        client = GenerationClient(raw, generation)
-        missing = 0
-        pages = _history_pages(client, end)
-        while not stopping():
-            if (raw.get(ACTIVE) or "") != generation:
-                return
-            if _foreground_busy(raw):
-                time.sleep(1)
-                continue
-            uids = next(pages, None)
-            if uids is None:
-                snapshot = counts.snapshot(end, missing)
-                with TemporaryDirectory(dir=directory) as work:
-                    candidate = Path(work) / CACHE_FILE
-                    candidate.write_text(json.dumps(snapshot), encoding="utf-8")
-                    # Publication of a retag switches the active generation under this lock.
-                    with file_lock(directory / "desired.lock", shared=True):
-                        if (raw.get(ACTIVE) or "") == generation:
-                            candidate.replace(directory / CACHE_FILE)
-                return
-            missing += _add_page(counts, client, index, uids)
+        yield True
+
+
+def refresh_snapshot(raw, directory, stopping):
+    """Calculate the detection charts while the scheduler owns the refresh lock."""
+    end = int(time.time())
+    generation = raw.get(ACTIVE) or ""
+    published = read_json(raw, "published") or read_json(raw, "desired") or {}
+    counts = DetectionCounts(published.get("rules", {}))
+    client = GenerationClient(raw, generation)
+    missing = 0
+    pages = _history_pages(client, end)
+    while not stopping():
+        if (raw.get(ACTIVE) or "") != generation:
+            return
+        if _foreground_busy(raw):
+            time.sleep(1)
+            continue
+        uids = next(pages, None)
+        if uids is None:
+            snapshot = counts.snapshot(end, missing)
+            # Retag publication switches the active generation under this lock.
+            with file_lock(directory / "desired.lock", shared=True):
+                if (raw.get(ACTIVE) or "") == generation:
+                    publish_snapshot(directory, CACHE_FILE, snapshot)
+            return
+        missing += _add_page(counts, client, uids)

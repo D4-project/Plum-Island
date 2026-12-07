@@ -30,6 +30,8 @@
 {% if stats_tab == "detections" %}
 <style nonce="{{ baselib.get_nonce() }}">
   .detection-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 1rem; }
+  .detection-chart-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: 12px; }
+  .detection-chart-heading h4 { margin: 0; }
   .detection-distribution { display: flex; flex-wrap: wrap; align-items: center; gap: 1.25rem; }
   .detection-distribution > svg { width: clamp(7rem, 11vw, 10rem); height: auto; }
   .detection-legend { flex: 1; font-variant-numeric: tabular-nums; }

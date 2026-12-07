@@ -1,5 +1,7 @@
 """Exact-once counters, atomic rollback, UTC grouping and portable schema."""
 
+import csv
+import re
 import runpy
 import sqlite3
 import tempfile
@@ -8,13 +10,25 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from urllib.parse import unquote
 
-from app.models import IngestionStatSample, Jobs, ScanStatBucket
-from app.utils.detection_stats import DetectionCounts
+from app import app
+from app.models import (
+    IngestionStatSample,
+    Jobs,
+    Ports,
+    Protos,
+    ScanProfiles,
+    ScanStatBucket,
+    Targets,
+)
+from app.utils.detection_stats import DetectionCounts, OVERVIEW_FILE, read_snapshot
+from app.utils.overview_stats import refresh_overview
 from app.utils.scan_stats import (
     activity_series,
     claim_completed_job,
@@ -392,6 +406,52 @@ class ScanStatsTest(unittest.TestCase):
         self.assertNotIn(">Apply</button>", html)
         self.assertIn('name="tab" value="scanning"', html)
 
+    def test_overview_inventory_survives_unavailable_backend(self):
+        """Preserve inventory semantics and the last complete snapshot on failure."""
+        port = Ports(value=443, name="HTTPS", proto=Protos(value="TCP", name="TCP"))
+        self.session.add_all(
+            [
+                ScanProfiles(name="A", ports=[port]),
+                ScanProfiles(name="B", ports=[port]),
+                Targets(value="8.8.8.8", is_ip_cidr=True),
+                Targets(value="1.1.1.0/30", is_ip_cidr=True),
+                Targets(value="2606:4700::/64", is_ip_cidr=True),
+                Targets(value="www.example.com", is_ip_cidr=False, active=False),
+                Targets(value="dev.corpinternal", is_ip_cidr=False),
+                Targets(value="10.0.0.0/8", is_ip_cidr=True),
+            ]
+        )
+        self.session.commit()
+        indexer = Mock()
+        indexer.objects_count.return_value = {"ip_count": 11, "uid_count": 19}
+        with tempfile.TemporaryDirectory() as work, patch(
+            "app.utils.overview_stats.TARGET_BATCH", 2
+        ):
+            directory = Path(work)
+            self.assertIsNone(read_snapshot(directory, OVERVIEW_FILE))
+            args = (self.engine, indexer, directory, ("corpinternal",))
+            refresh_overview(*args, lambda: False)
+            saved = read_snapshot(directory, OVERVIEW_FILE)
+            self.assertTrue(saved["published"].endswith("UTC"))
+            self.assertEqual(
+                saved,
+                {
+                    "published": saved["published"],
+                    "cidr_count": 2,
+                    "fqdn_count": 2,
+                    "cidr_host_count": 4 + 2**64,
+                    "total_hosts_to_scan": 7 + 2**64,
+                    "scanned_port_count": 1,
+                    "kv_scanned_host_count": 11,
+                    "kv_scan_result_count": 19,
+                },
+            )
+            indexer.objects_count.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                refresh_overview(*args, lambda: False)
+            refresh_overview(*args, lambda: True)
+            self.assertEqual(read_snapshot(directory, OVERVIEW_FILE), saved)
+
     def test_both_themes_keep_overview_separate_from_graphs(self):
         """Verify both themes keep overview separate from graphs."""
         from jinja2 import (
@@ -417,6 +477,9 @@ class ScanStatsTest(unittest.TestCase):
             ),
             autoescape=select_autoescape(),
         )
+        environment.filters["detection_chart_csv"] = app.jinja_env.filters[
+            "detection_chart_csv"
+        ]
         activity = activity_series(self.session, self.now)
         sample_ingestion_queue(self.session, self.now)
         ingestion = ingestion_series(self.session, self.now, "hour48")
@@ -444,25 +507,57 @@ class ScanStatsTest(unittest.TestCase):
                 baselib=SimpleNamespace(get_nonce=lambda: "nonce"),
             )
             detections = DetectionCounts({})
-            detections.observe(
-                (8443, "192.0.2.1"), {"proto:tls", "proto:http"}, {}, "negative"
-            )
+            detections.observe((8443, "192.0.2.1"), {"proto:tls", "proto:http"}, {})
+            snapshot = detections.snapshot(4_000_000, 0)
             charts = template.render(
                 stats_tab="detections",
                 refresh_time="03:10",
-                detections=detections.snapshot(4_000_000, 0),
+                detections=snapshot,
                 **context,
             )
             self.assertEqual(charts.count('class="detection-distribution"'), 2)
-            self.assertIn("Tested negative", charts)
+            self.assertIn("TLS only", charts)
+            self.assertIn("PQC ready", charts)
             self.assertIn('aria-current="page">Detections', charts)
             self.assertIn("Scheduled daily at 03:10 UTC", charts)
+            downloads = re.findall(
+                r'href="data:text/csv;charset=utf-8,([^"]+)"\s+download="([^"]+)"',
+                charts,
+            )
+            header = ["Detection", "Ports", "Share (%)"]
+            dates = f'{snapshot["start"][:10]}_{snapshot["end"][:10]}'
+            self.assertEqual(len(downloads), 2)
+            self.assertEqual(
+                {
+                    name: list(csv.reader(StringIO(unquote(body), newline="")))
+                    for body, name in downloads
+                },
+                {
+                    f"plum-web-servers-{dates}.csv": [header, ["Other", "1", "100.0"]],
+                    f"plum-post-quantum-tls-{dates}.csv": [
+                        header,
+                        ["TLS only", "1", "100.0"],
+                        ["PQC ready", "0", "0.0"],
+                    ],
+                },
+            )
             empty = template.render(
                 stats_tab="detections", refresh_time="03:10", detections=None, **context
             )
             self.assertIn("No snapshot yet", empty)
+            self.assertNotIn("data:text/csv", empty)
             self.assertNotIn("<circle", empty)
-            overview = template.render(stats_tab="overview", **context)
+            stats["published"] = "2026-12-07 02:01 UTC"
+            overview = template.render(
+                stats_tab="overview", refresh_time="03:10", **context
+            )
+            self.assertIn("Updated 2026-12-07 02:01 UTC", overview)
+            empty_overview = template.render(
+                stats_tab="overview", **{**context, "stats": None}, refresh_time="03:10"
+            )
+            self.assertIn("No overview snapshot yet", empty_overview)
+            self.assertIn("03:10 UTC", empty_overview)
+            self.assertNotIn("Target CIDRs", empty_overview)
             self.assertIn("Target CIDRs", overview)
             self.assertIn('aria-current="page">Overview', overview)
             self.assertNotIn("<svg", overview)
@@ -477,6 +572,16 @@ class ScanStatsTest(unittest.TestCase):
             self.assertEqual(ingestion_html.count("<svg"), 2)
             self.assertIn("Port documents awaiting ingestion", ingestion_html)
             self.assertIn("form.requestSubmit()", ingestion_html)
+
+    def test_detection_csv_preserves_labels_without_executing_formulas(self):
+        """A spreadsheet reads a tagged product as a single text cell."""
+        label = '=x,"é"\nend'
+        chart = {"slices": [{"label": label, "count": 1200, "percent": 66.6667}]}
+        exported = app.jinja_env.filters["detection_chart_csv"](chart)
+        self.assertEqual(
+            list(csv.reader(StringIO(exported, newline="")))[1:],
+            [["'" + label, "1200", "66.7"]],
+        )
 
     def test_simultaneous_submissions_count_once(self):
         """Verify simultaneous submissions count once."""

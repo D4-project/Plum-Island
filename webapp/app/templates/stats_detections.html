@@ -3,16 +3,21 @@
 <p>No snapshot yet. The nightly calculation starts at {{ refresh_time }} UTC.</p>
 {% else %}
 <p>{{ detections.start }} – {{ detections.end }} · Updated {{ detections.published }} · Scheduled daily at {{ refresh_time }} UTC.</p>
-<p>Each open TCP port counts once per IP address in each chart. The latest identified web server or conclusive TLS audit within the window determines its category.</p>
-{% if detections.missing_sources %}<p role="status">Historical source data unavailable for {{ "{:,}".format(detections.missing_sources) }} observations. Coverage may be incomplete.</p>{% endif %}
+<p>Each open TCP port counts once per IP address in each chart. The web chart uses the latest identified web server in the window.</p>
+{% if detections.missing_sources %}<p role="status">Incomplete indexed port data for {{ "{:,}".format(detections.missing_sources) }} observations. Coverage may be incomplete.</p>{% endif %}
 <div class="detection-charts">
 {% for key, title, note in [
   ('web', 'Web servers', 'Other includes unidentified HTTP servers, ambiguous detections and products outside the six most frequent.'),
-  ('tls', 'Post-quantum TLS', 'Tested negative means the audit rejected the tested post-quantum groups. Unknown includes unaudited and inconclusive TLS ports.')
+  ('tls', 'Post-quantum TLS', 'PQC ready includes every endpoint tagged proto:pqc_ready in the window. TLS only includes the remaining endpoints tagged proto:tls.')
 ] %}
   {% set chart = detections[key] %}
   <section class="stats-chart-panel" aria-labelledby="detection-{{ key }}">
-    <h4 id="detection-{{ key }}">{{ title }}</h4>
+    <div class="detection-chart-heading">
+      <h4 id="detection-{{ key }}">{{ title }}</h4>
+      <a class="btn btn-default btn-xs" href="data:text/csv;charset=utf-8,{{ chart|detection_chart_csv|urlencode }}"
+         download="plum-{{ title|lower|replace(' ', '-') }}-{{ detections.start[:10] }}_{{ detections.end[:10] }}.csv"
+         aria-label="Download {{ title }} CSV"><i class="fa fa-download" aria-hidden="true"></i> CSV</a>
+    </div>
     <p><strong>{{ "{:,}".format(chart.total) }}</strong> open ports</p>
     {% if chart.total %}
     <div class="detection-distribution">

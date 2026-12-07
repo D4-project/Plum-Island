@@ -88,7 +88,8 @@ from .utils.network_enrichment import (
 )
 from .utils.ip2asn import target_type
 from .utils.scan_stats import sample_ingestion_queue
-from .utils.detection_stats import REFRESH_REQUEST, refresh_snapshot
+from .utils.detection_stats import REFRESH_REQUEST, refresh_snapshot, statistics_refresh
+from .utils.overview_stats import refresh_overview
 from .utils.timeutils import utcnow_aware, utcnow_naive
 from .utils.filtered_scans import prepare_cycle, start_due_cycle
 from .utils.filtered_work import FilteredWorkStore
@@ -3743,22 +3744,35 @@ _stats_shutdown = threading.Event()
 
 
 def task_detection_statistics(requested_only=False):
-    """Publish both 30-day charts from a nightly or manual background pass."""
+    """Publish inventory, then detection charts, on the same nightly or manual run."""
 
     def stopping():
         return _stats_shutdown.is_set() or not threading.main_thread().is_alive()
 
-    try:
-        refresh_snapshot(
-            db.app.config["KVROCKS_IDX"].raw,
-            index,
-            state_directory(),
-            stopping,
-            requested_only=requested_only,
-        )
-    except BlockingIOError:
-        # Another scheduler process owns the snapshot calculation.
-        return
+    directory = state_directory()
+    config = db.app.config
+    with db.app.app_context():
+        indexer = config["KVROCKS_IDX"]
+        try:
+            with statistics_refresh(directory, requested_only) as claimed:
+                if not claimed or stopping():
+                    return
+                try:
+                    refresh_overview(
+                        db.engine,
+                        indexer,
+                        directory,
+                        config.get("TLDADD", ()),
+                        stopping,
+                    )
+                except Exception:  # pylint: disable=broad-exception-caught
+                    # The detection charts can still run when the inventory is unavailable.
+                    logger.exception("Overview statistics refresh failed")
+                if not stopping():
+                    refresh_snapshot(indexer.raw, directory, stopping)
+        except BlockingIOError:
+            # Another scheduler process owns the statistics refresh.
+            return
 
 
 def dispatch_requested_detection_statistics():

@@ -10,10 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StatsViewTest(unittest.TestCase):
-    """Stats must count each port configured by a scan profile only once."""
+    """Each tab reads only its own data source."""
 
-    def test_unique_scan_profile_ports_are_exposed_to_template(self):
-        """The Stats view queries distinct profile-associated port records."""
+    def test_cached_tabs_and_activity_tabs_use_their_own_sources(self):
+        """Overview and Detections perform exactly one cache read per request."""
         tree = ast.parse((ROOT / "webapp/app/views.py").read_text())
         view = next(
             node
@@ -28,62 +28,11 @@ class StatsViewTest(unittest.TestCase):
         ]
         view.body[0].decorator_list = []
 
-        class TargetValue:
-            """Regression checks for target value."""
-
-            value = "value"
-
-        class PortId:
-            """Regression checks for port id."""
-
-            id = "id"
-            scanprofiles = "scanprofiles"
-
-        class Query:
-            """Regression checks for query."""
-
-            def __init__(self, rows=None):
-                """Provide the init test fixture."""
-                self.rows = rows or []
-
-            def all(self):
-                """Provide the all test fixture."""
-                return self.rows
-
-            def join(self, _relationship):
-                """Provide the join test fixture."""
-                return self
-
-            def distinct(self):
-                """Provide the distinct test fixture."""
-                return self
-
-            def count(self):
-                """Provide the count test fixture."""
-                return 7
-
-        class Session:
-            """Regression checks for session."""
-
-            def query(self, field):
-                """Provide the query test fixture."""
-                return Query([] if field == TargetValue.value else None)
-
-        indexer = SimpleNamespace(
-            objects_count=lambda: {"ip_count": 11, "uid_count": 19}
-        )
         namespace = {
-            "Targets": TargetValue,
-            "Ports": PortId,
-            "db": SimpleNamespace(
-                session=Session(),
-                app=SimpleNamespace(config={"KVROCKS_IDX": indexer}),
-            ),
-            "is_valid_fqdn": lambda _value: False,
-            "is_valid_ip": lambda _value: False,
-            "is_valid_cidr": lambda _value: False,
-            "IPNetwork": None,
-            "KVrocksIndexer": None,
+            "db": SimpleNamespace(session=Mock()),
+            "app": SimpleNamespace(config={"STATS_REFRESH_TIME": "03:45"}),
+            "state_directory": Mock(return_value=ROOT),
+            "OVERVIEW_FILE": "stats-overview.json",
             "utcnow_naive": lambda: None,
             "request": SimpleNamespace(args={"tab": "overview"}),
             "PERIODS": ("hour", "hour48"),
@@ -95,18 +44,26 @@ class StatsViewTest(unittest.TestCase):
         instance = namespace["StatsView"]()
         instance.render_template = lambda _name, **context: context
 
-        context = instance.index()
-        self.assertEqual(context["stats"]["scanned_port_count"], 7)
-        self.assertEqual(context["stats"]["kv_scanned_host_count"], 11)
-        self.assertEqual(context["stats"]["kv_scan_result_count"], 19)
-        self.assertEqual(context["stats_tab"], "overview")
+        for snapshot in (None, {"scanned_port_count": 7}):
+            namespace["read_snapshot"] = Mock(return_value=snapshot)
+            for period, tool in (("hour", "all"), ("hour48", "masscan")):
+                namespace["request"].args = {
+                    "tab": "overview",
+                    "period": period,
+                    "tool": tool,
+                }
+                context = instance.index()
+                self.assertEqual(context["stats"], snapshot)
+                self.assertEqual(context["refresh_time"], "03:45")
+                namespace["read_snapshot"].assert_called_once_with(
+                    ROOT, namespace["OVERVIEW_FILE"]
+                )
+                namespace["read_snapshot"].reset_mock()
         namespace["activity_series"].assert_not_called()
+        namespace["ingestion_series"].assert_not_called()
 
         # Legacy Graphs links still select Scanning.
         namespace["request"].args = {"tab": "graphs", "period": "bad", "tool": "bad"}
-        namespace["db"].session.query = Mock(
-            side_effect=AssertionError("inventory query")
-        )
         graphs = instance.index()
         self.assertEqual(graphs["stats_tab"], "scanning")
         self.assertNotIn("stats", graphs)
@@ -123,8 +80,6 @@ class StatsViewTest(unittest.TestCase):
         )
 
         namespace["request"].args = {"tab": "detections"}
-        namespace["app"] = SimpleNamespace(config={"STATS_REFRESH_TIME": "03:45"})
-        namespace["state_directory"] = Mock(return_value=ROOT)
         for snapshot in (None, {"end": "yesterday"}):
             namespace["read_snapshot"] = Mock(return_value=snapshot)
             cached = instance.index()

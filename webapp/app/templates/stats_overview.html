@@ -1,3 +1,5 @@
+{% if stats %}
+<p>Updated {{ stats.published }} · Scheduled daily at {{ refresh_time }} UTC.</p>
 <div class="stats-grid">
   <div class="stats-card">
     <div class="stats-label">Target CIDRs</div>
@@ -28,3 +30,6 @@
     <div class="stats-value">{{ "{:,}".format(stats.kv_scan_result_count) }}</div>
   </div>
 </div>
+{% else %}
+<p>No overview snapshot yet. The nightly calculation starts at {{ refresh_time }} UTC.</p>
+{% endif %}

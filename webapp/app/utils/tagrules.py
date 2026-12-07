@@ -11,7 +11,11 @@ from threading import RLock
 from uuid import UUID
 
 import yaml
-from plum_antibodies import validate_tags, validate_term_whitespace
+from plum_antibodies import (
+    validate_tags,
+    validate_term_whitespace,
+    validate_web_server_names,
+)
 
 try:
     from .mutils import lowercase_dict, normalized_field_values
@@ -112,8 +116,9 @@ def format_tags_text(tags):
     return "\n".join(normalized)
 
 
-def _validate_rule_operands(query):
-    """Check authored terms before the runtime parser normalizes legacy queries."""
+def _validate_authored_rule(query, tags):
+    """Check new rule input while preserving previously stored rules on reads."""
+    validate_web_server_names(tags)
     for token in tokenize_query(query):
         if token.kind == "TERM":
             validate_term_whitespace(token.value)
@@ -150,7 +155,7 @@ def parse_tag_rule_yaml(yaml_body, *, validate_operands=True):
     if not tags:
         raise ValueError("Tag rule YAML requires at least one tag")
     if validate_operands:
-        _validate_rule_operands(query)
+        _validate_authored_rule(query, tags)
 
     return {
         "uuid": rule_uuid,
@@ -174,7 +179,7 @@ def normalize_tag_rule_fields(description, query, tags_value):
         raise ValueError("Tag rule requires a non-empty search query")
     if not tags:
         raise ValueError("Tag rule requires at least one tag")
-    _validate_rule_operands(query)
+    _validate_authored_rule(query, tags)
     return {
         "description": description,
         "query": query,

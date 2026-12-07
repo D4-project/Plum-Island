@@ -9,6 +9,7 @@ This module contains all code related to the GUI.
 """
 
 import calendar
+import csv
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import hashlib
@@ -44,7 +45,6 @@ from meilisearch.errors import MeilisearchApiError
 import requests
 from redis.exceptions import RedisError
 
-from netaddr import IPNetwork
 from sqlalchemy import String, cast, or_
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash
@@ -98,7 +98,7 @@ from .utils.ip_links import port_web_scheme
 from .utils.cipher_audit import cipher_audit_display
 from .utils.scanner_reports import display_scripts, report_engine
 from .utils.ptr_index import read_latest_ptrs, read_ptr_history
-from .utils.detection_stats import read_snapshot
+from .utils.detection_stats import OVERVIEW_FILE, read_snapshot
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
 from .utils.search_debug import profile_search_page
 from .utils.search_limit import LimitedIPSearch, split_result_limit
@@ -120,7 +120,7 @@ from .utils.scan_ports import DIRECT_PORT_FIELDS, proven_indexed_ports, read_sca
 from .utils.scan_port_backfill import scan_port_backfill_status
 from ptrclassify import PTRClassifier
 from .utils.search_timestamps import search_timestamps
-from .utils.resolved_export import write_resolved_csv
+from .utils.resolved_export import csv_cell, write_resolved_csv
 from .utils.report_query import validate_report_query
 from .utils.network_enrichment import refresh_target_network
 from .utils.ip_whois import WhoisLookupError, lookup_domain_whois
@@ -685,6 +685,17 @@ def get_target_search_time_range(pk):
         "from_ts": int(from_date.replace(tzinfo=timezone.utc).timestamp()),
         "to_ts": int(to_date.timestamp()),
     }
+
+
+@app.template_filter("detection_chart_csv")
+def detection_chart_csv(chart):
+    """Export the displayed snapshot's legend, including zero-count slices."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("Detection", "Ports", "Share (%)"))
+    for row in chart["slices"]:
+        writer.writerow((csv_cell(row["label"]), row["count"], f"{row['percent']:.1f}"))
+    return output.getvalue()
 
 
 # Add a Functions to jinja
@@ -5756,47 +5767,12 @@ class StatsView(BaseView):
                 ingestion=ingestion_series(db.session, utcnow_naive(), period),
                 **page,
             )
-        targets = db.session.query(Targets.value).all()
-        cidr_count = 0
-        fqdn_count = 0
-        cidr_host_count = 0
-        total_hosts_to_scan = 0
-
-        for row in targets:
-            target_value = str(row.value or "").strip()
-            if not target_value:
-                continue
-            if is_valid_fqdn(target_value, app.config.get("TLDADD", ())):
-                fqdn_count += 1
-                total_hosts_to_scan += 1
-                continue
-            if is_valid_ip(target_value):
-                total_hosts_to_scan += 1
-                continue
-            if is_valid_cidr(target_value):
-                cidr_count += 1
-                network_size = int(IPNetwork(target_value).size)
-                cidr_host_count += network_size
-                total_hosts_to_scan += network_size
-
-        stats = {
-            "cidr_count": cidr_count,
-            "fqdn_count": fqdn_count,
-            "cidr_host_count": cidr_host_count,
-            "total_hosts_to_scan": total_hosts_to_scan,
-            "scanned_port_count": (
-                db.session.query(Ports.id).join(Ports.scanprofiles).distinct().count()
-            ),
-            "kv_scanned_host_count": 0,
-            "kv_scan_result_count": 0,
-        }
-        kv_counts = (
-            db.app.config.get("KVROCKS_IDX")
-            or KVrocksIndexer(db.app.config["KVROCKS_HOST"], db.app.config["KVROCKS_PORT"])
-        ).objects_count()
-        stats["kv_scanned_host_count"] = kv_counts.get("ip_count", 0)
-        stats["kv_scan_result_count"] = kv_counts.get("uid_count", 0)
-        return self.render_template("stats.html", stats=stats, **page)
+        return self.render_template(
+            "stats.html",
+            stats=read_snapshot(state_directory(), OVERVIEW_FILE),
+            refresh_time=app.config.get("STATS_REFRESH_TIME", "02:00"),
+            **page,
+        )
 
 
 appbuilder.add_view(

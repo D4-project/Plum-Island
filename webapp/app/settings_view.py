@@ -46,7 +46,7 @@ class PlumSettingsView(BaseView):
     @has_access
     @permission_name("index")
     def calculate_statistics(self):
-        """Queue detection statistics independently of configuration edits."""
+        """Queue Overview and Detections independently of configuration edits."""
         if not self.appbuilder.sm.is_plum_settings_admin():
             abort(403)
         try:
@@ -68,7 +68,7 @@ class PlumSettingsView(BaseView):
         if state == "queued" and dispatch:
             dispatch()
         messages = {
-            "queued": "Calculation queued. Results will appear in Stats → Detections.",
+            "queued": "Calculation queued. Results will appear in Stats → Overview and Detections.",
             "already_queued": "A calculation is already queued.",
             "running": "A calculation is already running.",
         }

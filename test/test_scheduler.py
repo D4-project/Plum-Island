@@ -77,6 +77,7 @@ class StalledJobWatchdogTest(TestCase):
             mock.patch.object(
                 self.scheduler, "state_directory", return_value=Path(work)
             ),
+            mock.patch.object(self.scheduler, "refresh_overview") as overview,
             mock.patch.object(self.scheduler, "refresh_snapshot") as refresh,
         ):
             cron = self.scheduler.scheduler.get_job("nightly_detection_statistics")
@@ -91,7 +92,15 @@ class StalledJobWatchdogTest(TestCase):
                 (worker,) = enqueue.call_args.args
                 self.assertEqual(enqueue.call_args.kwargs["trigger"], "date")
                 worker(**enqueue.call_args.kwargs["kwargs"])
-            self.assertTrue(refresh.call_args.kwargs["requested_only"])
+            overview.assert_called_once()
+            refresh.assert_called_once()
+            worker(requested_only=True)
+            overview.assert_called_once()
+            refresh.assert_called_once()
+            overview.side_effect = RuntimeError("Inventory unavailable")
+            with self.assertLogs("flask_appbuilder", level="ERROR"):
+                worker()
+            self.assertEqual(refresh.call_count, 2)
             self.assertEqual(
                 self.scheduler.scheduler.get_job(cron.id).trigger, cron.trigger
             )

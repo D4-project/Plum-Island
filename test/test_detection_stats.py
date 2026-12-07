@@ -1,16 +1,14 @@
-"""Unique endpoints, explicit audit evidence, bounded history and atomic charts."""
+"""Unique tagged endpoints, bounded history and atomic charts."""
 
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from test.test_kvrocks_search import make_indexer
 
 from app.utils import detection_stats as stats
-from app.utils.cipher_audit import port_pqc_result
 from plum_settings.registry import SETTINGS, SettingsError, parse_value
 
 # pylint: disable=protected-access
@@ -28,112 +26,119 @@ class DetectionStatsTest(unittest.TestCase):
         }
         counts = stats.DetectionCounts(rules)
         endpoint = (8443, "2001:db8::1")
-        counts.observe(endpoint, {"proto:tls", "proto:http"}, {}, None)
+        counts.observe(endpoint, {"proto:tls", "proto:http"}, {})
         counts.observe(
             endpoint,
             {"type:webserver", "product:nginx", "product:wordpress"},
             {"n", "w"},
-            "negative",
         )
         counts.observe(
             endpoint,
             {"type:webserver", "product:httpd", "proto:pqc_ready"},
             {"a"},
-            "confirmed",
         )
-        counts.observe((22, "192.0.2.1"), {"proto:ssh"}, {}, None)
-        counts.observe(
-            (80, "192.0.2.1"), {"proto:http", "product:wordpress"}, {"w"}, None
-        )
-        counts.observe((8443, "192.0.2.1"), {"proto:tls"}, {}, None)
-        counts.observe((443, "192.0.2.1"), {"proto:pqc_ready"}, {}, None)
+        counts.observe((22, "192.0.2.1"), {"proto:ssh"}, {})
+        counts.observe((80, "192.0.2.1"), {"proto:http", "product:wordpress"}, {"w"})
+        counts.observe((8443, "192.0.2.1"), {"proto:tls"}, {})
+        counts.observe((443, "192.0.2.1"), {"proto:pqc_ready"}, {})
         result = counts.snapshot(3_000_000, 0)
         self.assertEqual(result["web"]["total"], 2)
         self.assertEqual(
             [(r["label"], r["count"]) for r in result["web"]["slices"]],
             [("nginx", 1), ("Other", 1)],
         )
-        self.assertEqual([r["count"] for r in result["tls"]["slices"]], [1, 1, 1])
+        self.assertEqual([r["count"] for r in result["tls"]["slices"]], [1, 2])
 
     def test_legacy_and_compact_observations(self):
-        """Read text-only audits without fetching new, closed or Masscan documents."""
+        """Count tag membership, even on old scans, and never infer it from raw audit fields."""
         client = make_indexer(
-            {"tags:archived": {"proto:http"}, "engine:masscan": {"mass"}}
+            {
+                "tag:proto:tls": {"legacy", "closed", "archived", "multi"},
+                "tag:proto:pqc_ready": {"archived"},
+                "tag:type:webserver": {"archived"},
+                "tags:archived": {"type:webserver", "product:nginx"},
+                "port_protocols:archived": {"tcp/8443"},
+                "port_protocols:multi": {"tcp/80", "tcp/443"},
+            }
         ).r
-        for uid in ("mass", "closed", "archived"):
+        uids = ["legacy", "audit-only", "closed", "archived", "multi"]
+        for uid in uids:
             client.strings[f"uid:{uid}"] = "192.0.2.1"
-        client.strings["scan_port:mass"] = json.dumps(
+        client.strings["scan_port:legacy"] = json.dumps(
             {
                 "protocol": "tcp",
-                "port": 443,
                 "open_tcp_port": 443,
-                "tags": ["proto:tls"],
+                "pqc": "confirmed",
             }
         )
+        client.strings["scan_port:audit-only"] = "irrelevant data must never be loaded"
         client.strings["scan_port:closed"] = json.dumps(
             {
                 "protocol": "tcp",
                 "port": 22,
                 "open": False,
-                "pqc": None,
-                "tags": ["proto:tls"],
             }
         )
+        counts = stats.DetectionCounts(
+            {"n": {"tags": ["type:webserver", "product:nginx"]}}
+        )
+        self.assertEqual(stats._add_page(counts, client, uids), 1)
+        self.assertEqual(
+            counts.tls, {(443, "192.0.2.1"): False, (8443, "192.0.2.1"): True}
+        )
+        self.assertEqual(counts.web, {(8443, "192.0.2.1"): "nginx"})
 
-        def fetch(query):
-            self.assertEqual(query["ids"], ["archived"])
-            script = {"id": "cipher-audit"}
-            if "body.ports.scripts.output" in query["fields"]:
-                script["output"] = (
-                    "\n  Post-Quantum Cryptography: False\n  tls_supported: TLSv1.2"
-                )
-            port = {
-                "portid": "8443",
-                "protocol": "tcp",
-                "state": {"state": "open"},
-                "scripts": [script],
-            }
-            return SimpleNamespace(
-                results=[{"id": "archived", "body": {"ports": [port]}}]
+    def test_long_legacy_products_keep_separate_counts_and_short_cached_labels(self):
+        """Both fresh and pre-upgrade snapshots supply the same labels to HTML and CSV."""
+        prefix = "example-web-server-family"
+        products = [prefix + "-primary", prefix + "-secondary", prefix]
+        rules = {
+            name: {"tags": ["type:webserver", f"product:{name}"]} for name in products
+        }
+        counts = stats.DetectionCounts(rules)
+        for port, name in enumerate([products[0], *products], 80):
+            counts.observe((port, "192.0.2.1"), set(rules[name]["tags"]), {name})
+        snapshot = counts.snapshot(4_000_000, 0)
+        chart = snapshot["web"]
+        rows = [(row["label"], row["count"]) for row in chart["slices"]]
+        self.assertEqual(
+            rows,
+            [
+                (prefix[:24] + "…", 2),
+                (prefix, 1),
+                (prefix[:23] + "…2", 1),
+                ("Other", 0),
+            ],
+        )
+        self.assertEqual(chart["total"], 4)
+        with TemporaryDirectory() as work:
+            path = Path(work)
+            stats.publish_snapshot(path, stats.CACHE_FILE, snapshot)
+            self.assertEqual(stats.read_snapshot(path), snapshot)
+            chart["slices"][0]["label"] = products[0]
+            chart["slices"][2]["label"] = products[1]
+            stats.publish_snapshot(path, stats.CACHE_FILE, snapshot)
+            restored = stats.read_snapshot(path)["web"]
+            self.assertEqual(
+                [(row["label"], row["count"]) for row in restored["slices"]], rows
             )
-
-        index = Mock()
-        index.get_documents.side_effect = fetch
-        counts = stats.DetectionCounts({})
-        self.assertEqual(
-            stats._add_page(counts, client, index, ["mass", "closed", "archived"]), 0
-        )
-        self.assertEqual(index.get_documents.call_count, 2)
-        self.assertEqual(
-            counts.tls,
-            {(443, "192.0.2.1"): None, (8443, "192.0.2.1"): "negative"},
-        )
-        self.assertEqual(len(counts.web), 1)
-        self.assertIsNone(
-            port_pqc_result(
-                {"scripts": [{"id": "cipher-audit", "output": "ERROR: no TLS reply"}]}
-            )
-        )
-        self.assertEqual(
-            port_pqc_result(
-                {
-                    "scripts": [
-                        {
-                            "id": "cypher-audit",
-                            "Post-Quantum Cryptography": "Unknown",
-                            "tls_supported": "TLSv1.2",
-                        }
-                    ]
-                }
-            ),
-            "unknown",
-        )
 
     def test_each_open_tcp_port_counts_once_per_ip(self):
         """Duplicate observations across engines and pages share the same port/IP."""
-        client = make_indexer({"engine:masscan": {"new"}}).r
+        client = make_indexer(
+            {
+                "tag:proto:http": {
+                    "new",
+                    "older",
+                    "other-port",
+                    "other-ip",
+                    "out-of-scope",
+                },
+                "tag:proto:tls": {"new", "other-port", "other-ip", "out-of-scope"},
+                "tag:proto:pqc_ready": {"older"},
+            }
+        ).r
         counts = stats.DetectionCounts({})
-        index = Mock()
         observations = [
             ("new", "2001:db8::1", 443, "tcp"),
             ("older", "2001:0db8:0:0:0:0:0:1", 443, "tcp"),
@@ -148,16 +153,54 @@ class DetectionStatsTest(unittest.TestCase):
                     "protocol": protocol,
                     "open": True,
                     "port": number,
-                    "pqc": "negative" if uid == "older" else None,
                     "tags": ["proto:http", "proto:tls"],
                 }
             )
-            stats._add_page(counts, client, index, [uid])
+            stats._add_page(counts, client, [uid])
         expected = {(443, "2001:db8::1"), (8443, "2001:db8::1"), (443, "192.0.2.1")}
         self.assertEqual(set(counts.web), expected)
         self.assertEqual(set(counts.tls), expected)
-        self.assertEqual(counts.tls[(443, "2001:db8::1")], "negative")
-        index.get_documents.assert_not_called()
+        self.assertTrue(counts.tls[(443, "2001:db8::1")])
+
+    def test_unrelated_window_skips_port_and_ip_reads(self):
+        """One tag membership pipeline answers an empty batch."""
+        client = make_indexer({}).r
+        counts = stats.DetectionCounts({})
+        self.assertEqual(stats._add_page(counts, client, ["unrelated"]), 0)
+        self.assertEqual(len(client.batches), 1)
+        self.assertTrue(
+            all(command[0] == "members" for command in client.batches[0][1])
+        )
+
+    def test_expired_pqc_tag_does_not_mark_a_current_tls_endpoint(self):
+        """Apply the time window before deduplicating the same port/IP across scans."""
+        now = 4_000_000
+        client = make_indexer(
+            {
+                "tag:proto:tls": {"today", "repeat", "another-port"},
+                "tag:proto:pqc_ready": {"expired", "another-port"},
+            }
+        ).r
+        client.sorted_sets["last_seen_index"] = {
+            "today": now,
+            "repeat": now - 1,
+            "another-port": now - stats.WINDOW,
+            "expired": now - stats.WINDOW - 1,
+        }
+        for uid in client.sorted_sets["last_seen_index"]:
+            port = 8443 if uid == "another-port" else 443
+            client.strings[f"uid:{uid}"] = "192.0.2.1"
+            client.strings[f"scan_port:{uid}"] = json.dumps(
+                {"protocol": "tcp", "open_tcp_port": port}
+            )
+        counts = stats.DetectionCounts({})
+        with patch.object(stats, "BATCH", 1):
+            for batch in stats._history_pages(client, now):
+                stats._add_page(counts, client, batch)
+        self.assertEqual(
+            counts.tls, {(443, "192.0.2.1"): False, (8443, "192.0.2.1"): True}
+        )
+        self.assertEqual(counts.snapshot(now, 0)["tls"]["total"], 2)
 
     def test_tied_pages_and_rolling_window(self):
         """Stop at precisely 30 days even when the last-seen timestamp spans pages."""
@@ -184,13 +227,13 @@ class DetectionStatsTest(unittest.TestCase):
             with patch.object(
                 stats, "_foreground_busy", return_value=False
             ), patch.object(stats, "_history_pages", return_value=iter([])):
-                stats.refresh_snapshot(raw, Mock(), directory, lambda: False)
+                stats.refresh_snapshot(raw, directory, lambda: False)
             previous = stats.read_snapshot(directory)
             self.assertEqual(previous["tls"]["total"], 0)
             with patch.object(
                 stats, "_foreground_busy", side_effect=TimeoutError
             ), self.assertRaises(TimeoutError):
-                stats.refresh_snapshot(raw, Mock(), directory, lambda: False)
+                stats.refresh_snapshot(raw, directory, lambda: False)
             self.assertEqual(stats.read_snapshot(directory), previous)
 
     def test_schedule_accepts_only_a_utc_clock_time(self):
@@ -206,7 +249,7 @@ class DetectionStatsTest(unittest.TestCase):
         """Duplicate submissions, an active worker and stale dispatches are coalesced."""
         with TemporaryDirectory() as work:
             directory = Path(work)
-            raw, index = Mock(), Mock()
+            raw = Mock()
             raw.get.return_value = None
             for manual in (True, False):
                 self.assertEqual(stats.request_snapshot(directory), "queued")
@@ -221,12 +264,11 @@ class DetectionStatsTest(unittest.TestCase):
                 ), patch.object(
                     stats, "_history_pages", side_effect=empty_history
                 ) as read_history:
-                    stats.refresh_snapshot(
-                        raw, index, directory, lambda: False, requested_only=manual
-                    )
-                    stats.refresh_snapshot(
-                        raw, index, directory, lambda: False, requested_only=True
-                    )
+                    with stats.statistics_refresh(directory, manual) as claimed:
+                        self.assertTrue(claimed)
+                        stats.refresh_snapshot(raw, directory, lambda: False)
+                    with stats.statistics_refresh(directory, True) as claimed:
+                        self.assertFalse(claimed)
                     read_history.assert_called_once()
                 self.assertIsNotNone(stats.read_snapshot(directory))
                 self.assertFalse((directory / stats.REFRESH_REQUEST).exists())

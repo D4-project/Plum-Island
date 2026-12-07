@@ -182,7 +182,7 @@ SCAN_DELAY = 12
 
 # How many time between job scheduling in minutes
 SCHEDULER_DELAY = 10
-# UTC time for the nightly 30-day detection statistics snapshot.
+# UTC time for the nightly Overview and Detections snapshots.
 STATS_REFRESH_TIME = "02:00"
 
 # Scheduler-supervised background indexing. Initial tuning values, not latency

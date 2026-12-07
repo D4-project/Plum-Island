@@ -189,8 +189,8 @@ Do not reintroduce a global correlated `UPDATE target_scan_states ... WHERE work
 
 - SQLAlchemy/SQLite: local relational application state for targets, jobs, bots, API keys, scan profiles, and orchestration metadata. It is not the database of scanned host result content.
 - Local JSON files in `JSON_FOLDER`: raw job result files received from bots.
-- Meilisearch: stores exported host documents derived from scan JSON so documents can be retrieved again by UID and explored from the UI.
-- Kvrocks: stores the keyword index built from parsed results and powers fielded search such as `ip`, `net`, `fqdn`, `http_server`, `x509_subject`, and similar criteria.
+- Use Kvrocks first for queries and aggregations over indexed scan data. It holds parsed fields, tags, per-port summaries, timestamps and their indexes. The nightly Detections statistics must use Kvrocks exclusively.
+- Treat Meilisearch as cold storage for full scan documents. Retrieve a document there when the operation needs its full content or a field unavailable in Kvrocks. Examples include displaying a raw report and rebuilding an index from source documents. If Kvrocks can answer the question, use it directly.
 
 Do not describe Kvrocks as “Redis” in project documentation. The code uses the Redis protocol client library to talk to a Kvrocks server, but the backend product in this project is Kvrocks.
 
