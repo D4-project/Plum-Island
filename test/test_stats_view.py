@@ -122,6 +122,17 @@ class StatsViewTest(unittest.TestCase):
             namespace["db"].session, None, "hour48"
         )
 
+        namespace["request"].args = {"tab": "detections"}
+        namespace["app"] = SimpleNamespace(config={"STATS_REFRESH_TIME": "03:45"})
+        namespace["state_directory"] = Mock(return_value=ROOT)
+        for snapshot in (None, {"end": "yesterday"}):
+            namespace["read_snapshot"] = Mock(return_value=snapshot)
+            cached = instance.index()
+            self.assertEqual(cached["detections"], snapshot)
+            self.assertEqual(cached["refresh_time"], "03:45")
+            namespace["read_snapshot"].assert_called_once_with(ROOT)
+        namespace["db"].session.query.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -86,7 +86,7 @@
             {% else %}
               <input id="setting-{{ field.key }}" name="{{ field.key }}" class="form-control" value="{{ item.value }}" aria-describedby="help-{{ field.key }}"
                 {% if field.value_type in ['int', 'float', 'port'] %}type="number" step="{{ 'any' if field.value_type == 'float' else '1' }}"{% if field.minimum is not none %} min="{{ field.minimum }}"{% endif %}{% if field.kind == 'port' %} min="1" max="65535"{% endif %}{% if field.key == 'SCHEDULER_QUEUE_STATE_BATCH_SIZE' %} max="256"{% endif %}
-                {% elif field.kind == 'email' %}type="email"{% elif field.kind == 'url' %}type="url"{% else %}type="text"{% endif %}{% if not field.optional and not item.inherited %} required{% endif %}>
+                {% elif field.kind == 'time' %}type="time"{% elif field.kind == 'email' %}type="email"{% elif field.kind == 'url' %}type="url"{% else %}type="text"{% endif %}{% if not field.optional and not item.inherited %} required{% endif %}>
             {% endif %}
             <div id="help-{{ field.key }}" class="settings-help">
               <p>{{ field.help }}</p>
@@ -94,6 +94,10 @@
               <p class="settings-application">{% if field.inactive %}<strong>Inactive legacy setting</strong>{% else %}<strong>Restart required:</strong> Plum-Island{% endif %}</p>
               <p class="settings-key"><code>{{ field.key }}</code></p>
             </div>
+            {% if field.key == "STATS_REFRESH_TIME" %}
+            <button type="button" class="btn btn-default" data-calculate-stats="{{ url_for('PlumSettingsView.calculate_statistics') }}">Calculate now</button>
+            <span role="status" data-calculate-stats-status></span>
+            {% endif %}
             {% if item.pending %}
             <p class="settings-pending-note"><strong>Pending restart.</strong>{% if not field.secret %} Currently applied: <span>{{ item.applied or 'Not set' }}</span>{% else %} The active credential is unchanged.{% endif %}</p>
             {% endif %}

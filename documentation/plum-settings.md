@@ -5,7 +5,7 @@ and background work. The configured Flask-AppBuilder administrator role is
 required for both the menu and direct requests; assigning the view's permissions
 to another role does not grant access.
 
-The page displays 56 Plum settings from `webapp/config.py.template`.
+The page displays 57 Plum settings from `webapp/config.py.template`.
 Authentication, themes, Flask/FAB options and SQLAlchemy configuration remain in
 `config.py`. Runtime clients and scheduler state are not editable.
 
@@ -28,6 +28,27 @@ controls the Location card in the IP detail **Informations** tab. Restart
 **Plum-Island** after changing it. See [network requirements](network.md#browser-and-scanner-traffic)
 for the browser’s tile requests.
 
+## Nightly detection statistics
+
+Under **Scanning and scheduling**, set **Nightly detection statistics (UTC)**
+(`STATS_REFRESH_TIME`, default `02:00`) to the desired 24-hour time.
+Restart Plum-Island to apply a schedule change. At that time the scheduler processes
+observations last seen in the preceding 30 days, yielding between batches
+during search and ingestion. Administrators can also click **Calculate now** next
+to the schedule to queue both charts immediately, including the first snapshot.
+The controller wakes its scheduler immediately. A separate scheduler process
+picks up the request on its next index supervision tick. Repeated clicks share a
+queued or running calculation. This action preserves unsaved settings and the
+nightly schedule. Results appear in **Stats → Detections** when ready.
+
+**Stats → Detections** reads a small, atomically replaced file in the controller's
+index state directory. Both charts count each distinct pair of open TCP port
+number and IP address once in the window. The web chart uses the latest server identified
+by a matching Antibodies rule and groups less common or unidentified servers under
+**Other**. The TLS chart uses the latest conclusive post-quantum audit. An ordinary
+TLS observation keeps its endpoint in **Unknown** if the window contains no
+conclusive audit. The window and last successful refresh time are visible in the tab.
+
 ## Cards and field help
 
 Cards group connectivity to Meilisearch, Kvrocks, CIRCL services and SMTP;
@@ -38,7 +59,7 @@ after saving a different value. Empty defaults say **Not set**; the insecure
 example Meilisearch key is never offered as a usable default.
 
 `SCAN_DELAY` is an inactive legacy setting: scan frequency belongs to scan
-profiles. It is explained and read-only; the remaining 54 fields are editable.
+profiles. It is explained and read-only; the other active fields are editable.
 The obsolete `LOG_ROTATION_DAYS` field is omitted: log files always rotate daily
 at local midnight. **Log retention** controls how long old log files are kept.
 Administrators can read regular `.log` files from the configured **Log directory**

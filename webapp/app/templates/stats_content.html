@@ -1,6 +1,6 @@
 <nav aria-label="Statistics views">
   <ul class="nav nav-tabs stats-tabs">
-    {% for tab, label in [("scanning", "Scanning"), ("ingestion", "Ingestion"), ("overview", "Overview")] %}
+    {% for tab, label in [("scanning", "Scanning"), ("ingestion", "Ingestion"), ("detections", "Detections"), ("overview", "Overview")] %}
     <li{% if stats_tab == tab %} class="active"{% endif %}><a href="?tab={{ tab }}&amp;period={{ period }}&amp;tool={{ tool }}"{% if stats_tab == tab %} aria-current="page"{% endif %}>{{ label }}</a></li>
     {% endfor %}
   </ul>
@@ -9,6 +9,8 @@
   {% include "scan_activity.html" %}
 {% elif stats_tab == "ingestion" %}
   {% include "ingestion_activity.html" %}
+{% elif stats_tab == "detections" %}
+  {% include "stats_detections.html" %}
 {% else %}
   {% include "stats_overview.html" %}
 {% endif %}

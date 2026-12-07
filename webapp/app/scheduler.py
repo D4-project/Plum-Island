@@ -88,6 +88,7 @@ from .utils.network_enrichment import (
 )
 from .utils.ip2asn import target_type
 from .utils.scan_stats import sample_ingestion_queue
+from .utils.detection_stats import REFRESH_REQUEST, refresh_snapshot
 from .utils.timeutils import utcnow_aware, utcnow_naive
 from .utils.filtered_scans import prepare_cycle, start_due_cycle
 from .utils.filtered_work import FilteredWorkStore
@@ -3724,6 +3725,7 @@ def task_supervise_indexing():
     """Observe committed rule changes and supervise the independent child."""
     db.session.remove()
     try:
+        dispatch_requested_detection_statistics()
         return index_supervisor.tick()
     finally:
         db.session.remove()
@@ -3737,8 +3739,54 @@ def task_sample_ingestion():
         db.session.remove()
 
 
+_stats_shutdown = threading.Event()
+
+
+def task_detection_statistics(requested_only=False):
+    """Publish both 30-day charts from a nightly or manual background pass."""
+
+    def stopping():
+        return _stats_shutdown.is_set() or not threading.main_thread().is_alive()
+
+    try:
+        refresh_snapshot(
+            db.app.config["KVROCKS_IDX"].raw,
+            index,
+            state_directory(),
+            stopping,
+            requested_only=requested_only,
+        )
+    except BlockingIOError:
+        # Another scheduler process owns the snapshot calculation.
+        return
+
+
+def dispatch_requested_detection_statistics():
+    """Hand a manual request to a worker while keeping the nightly cron intact."""
+    if (state_directory() / REFRESH_REQUEST).is_file():
+        scheduler.add_job(
+            task_detection_statistics,
+            trigger="date",
+            id="requested_detection_statistics",
+            kwargs={"requested_only": True},
+            replace_existing=True,
+        )
+
+
 # Start the scheduled jobs.
 scheduler = SafeBackgroundScheduler()
+stats_hour, stats_minute = db.app.config.get("STATS_REFRESH_TIME", "02:00").split(":")
+scheduler.add_job(
+    func=task_detection_statistics,
+    trigger="cron",
+    hour=int(stats_hour),
+    minute=int(stats_minute),
+    timezone="UTC",
+    id="nightly_detection_statistics",
+    max_instances=1,
+    coalesce=True,
+    misfire_grace_time=600,
+)
 scheduler.add_job(
     func=task_sample_ingestion,
     trigger="cron",
@@ -3790,10 +3838,14 @@ scheduler.add_job(
     minutes=JOB_CLEANUP_INTERVAL_MINUTES,
 )
 scheduler.start()
+db.app.extensions["plum_dispatch_detection_stats"] = (
+    dispatch_requested_detection_statistics
+)
 
 
 def _shutdown_scheduler():
     """Stop APScheduler before Python tears down its thread pool."""
+    _stats_shutdown.set()
     index_supervisor.stop()
     if scheduler.running:
         try:

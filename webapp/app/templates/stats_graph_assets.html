@@ -27,3 +27,14 @@
   }
 })();
 </script>
+{% if stats_tab == "detections" %}
+<style nonce="{{ baselib.get_nonce() }}">
+  .detection-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 1rem; }
+  .detection-distribution { display: flex; flex-wrap: wrap; align-items: center; gap: 1.25rem; }
+  .detection-distribution > svg { width: clamp(7rem, 11vw, 10rem); height: auto; }
+  .detection-legend { flex: 1; font-variant-numeric: tabular-nums; }
+  .detection-legend th, .detection-legend td { padding: .3em .4em; text-align: right; white-space: nowrap; }
+  .detection-legend th:first-child { text-align: left; white-space: normal; }
+  .detection-note { margin: 1rem 0 0; }
+</style>
+{% endif %}

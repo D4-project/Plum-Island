@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from app.models import IngestionStatSample, Jobs, ScanStatBucket
+from app.utils.detection_stats import DetectionCounts
 from app.utils.scan_stats import (
     activity_series,
     claim_completed_job,
@@ -442,6 +443,25 @@ class ScanStatsTest(unittest.TestCase):
                 tool="all",
                 baselib=SimpleNamespace(get_nonce=lambda: "nonce"),
             )
+            detections = DetectionCounts({})
+            detections.observe(
+                (8443, "192.0.2.1"), {"proto:tls", "proto:http"}, {}, "negative"
+            )
+            charts = template.render(
+                stats_tab="detections",
+                refresh_time="03:10",
+                detections=detections.snapshot(4_000_000, 0),
+                **context,
+            )
+            self.assertEqual(charts.count('class="detection-distribution"'), 2)
+            self.assertIn("Tested negative", charts)
+            self.assertIn('aria-current="page">Detections', charts)
+            self.assertIn("Scheduled daily at 03:10 UTC", charts)
+            empty = template.render(
+                stats_tab="detections", refresh_time="03:10", detections=None, **context
+            )
+            self.assertIn("No snapshot yet", empty)
+            self.assertNotIn("<circle", empty)
             overview = template.render(stats_tab="overview", **context)
             self.assertIn("Target CIDRs", overview)
             self.assertIn('aria-current="page">Overview', overview)

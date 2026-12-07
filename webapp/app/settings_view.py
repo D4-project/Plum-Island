@@ -1,10 +1,22 @@
 """Administrator-only configuration page with explicit restart semantics."""
 
-from flask import abort, current_app, flash, make_response, redirect, request, url_for
+from flask import (
+    abort,
+    current_app,
+    flash,
+    jsonify,
+    make_response,
+    redirect,
+    request,
+    url_for,
+)
 from flask_appbuilder import BaseView, expose, has_access
+from flask_appbuilder.security.decorators import permission_name
 from flask_wtf.csrf import validate_csrf
 from wtforms.validators import ValidationError
 
+from app.utils.detection_stats import request_snapshot
+from app.utils.index_reconciliation import state_directory
 from plum_settings.forms import cards_for, overrides_from_form
 from plum_settings.registry import SettingsError
 from plum_settings.store import SettingsConflict
@@ -29,6 +41,40 @@ class PlumSettingsView(BaseView):
     route_base = "/plumsettings"
     default_view = "index"
     base_permissions = ["can_index"]
+
+    @expose("/calculate-statistics", methods=["POST"])
+    @has_access
+    @permission_name("index")
+    def calculate_statistics(self):
+        """Queue detection statistics independently of configuration edits."""
+        if not self.appbuilder.sm.is_plum_settings_admin():
+            abort(403)
+        try:
+            validate_csrf(request.form.get("csrf_token"))
+        except ValidationError:
+            return self._private_response(
+                jsonify(message="Reload Plum Settings and try again."), 400
+            )
+        try:
+            state = request_snapshot(state_directory())
+        except OSError:
+            return self._private_response(
+                jsonify(
+                    message="Unable to queue the calculation. Check the controller's index state directory."
+                ),
+                503,
+            )
+        dispatch = current_app.extensions.get("plum_dispatch_detection_stats")
+        if state == "queued" and dispatch:
+            dispatch()
+        messages = {
+            "queued": "Calculation queued. Results will appear in Stats → Detections.",
+            "already_queued": "A calculation is already queued.",
+            "running": "A calculation is already running.",
+        }
+        return self._private_response(
+            jsonify(message=messages[state]), 202 if state == "queued" else 200
+        )
 
     @expose("/", methods=["GET", "POST"])
     @has_access
@@ -123,13 +169,11 @@ class PlumSettingsView(BaseView):
         )
 
     @staticmethod
-    def _private_response(body, status=200):
+    def _private_response(body, status=None):
         """Prevent configuration values from entering shared or browser caches."""
-        response = (
-            make_response(body, status)
-            if isinstance(body, str)
-            else make_response(body)
-        )
+        response = make_response(body)
+        if status is not None:
+            response.status_code = status
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "same-origin"
         return response

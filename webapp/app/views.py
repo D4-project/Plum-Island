@@ -92,12 +92,13 @@ from .utils.index_activity import (
     prioritized_search,
     pacing_status,
 )
-from .utils.index_reconciliation import reconciliation_status
+from .utils.index_reconciliation import reconciliation_status, state_directory
 from .utils.index_retry import transient_error
 from .utils.ip_links import port_web_scheme
 from .utils.cipher_audit import cipher_audit_display
 from .utils.scanner_reports import display_scripts, report_engine
 from .utils.ptr_index import read_latest_ptrs, read_ptr_history
+from .utils.detection_stats import read_snapshot
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
 from .utils.search_debug import profile_search_page
 from .utils.search_limit import LimitedIPSearch, split_result_limit
@@ -5721,12 +5722,28 @@ class StatsView(BaseView):
     def index(self):
         """Load only the metrics for the selected statistics tab."""
         stats_tab = request.args.get("tab")
-        stats_tab = stats_tab if stats_tab in ("overview", "ingestion") else "scanning"
+        stats_tab = (
+            stats_tab
+            if stats_tab in ("overview", "ingestion", "detections")
+            else "scanning"
+        )
         period = request.args.get("period", "hour")
         tool = request.args.get("tool", "all")
         period = period if period in PERIODS else "hour"
         tool = tool if tool in ("all", "nmap", "masscan") else "all"
-        page = {"title": "Stats", "stats_tab": stats_tab, "period": period, "tool": tool}
+        page = {
+            "title": "Stats",
+            "stats_tab": stats_tab,
+            "period": period,
+            "tool": tool,
+        }
+        if stats_tab == "detections":
+            return self.render_template(
+                "stats.html",
+                detections=read_snapshot(state_directory()),
+                refresh_time=app.config.get("STATS_REFRESH_TIME", "02:00"),
+                **page,
+            )
         if stats_tab == "scanning":
             return self.render_template(
                 "stats.html",

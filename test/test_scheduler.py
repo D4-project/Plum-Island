@@ -68,6 +68,34 @@ class StalledJobWatchdogTest(TestCase):
             datetime(2026, 7, 29, 10, 0, 0),
         )
 
+    def test_requested_detection_statistics_dispatch(self):
+        """A click schedules a one-shot worker without rescheduling the nightly job."""
+        from app.utils.detection_stats import request_snapshot
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            mock.patch.object(
+                self.scheduler, "state_directory", return_value=Path(work)
+            ),
+            mock.patch.object(self.scheduler, "refresh_snapshot") as refresh,
+        ):
+            cron = self.scheduler.scheduler.get_job("nightly_detection_statistics")
+            dispatch = self.scheduler.db.app.extensions["plum_dispatch_detection_stats"]
+            with mock.patch.object(self.scheduler.scheduler, "add_job") as enqueue:
+                dispatch()
+                enqueue.assert_not_called()
+                request_snapshot(Path(work))
+                with mock.patch.object(self.scheduler.index_supervisor, "tick"):
+                    self.scheduler.task_supervise_indexing()
+                enqueue.assert_called_once()
+                (worker,) = enqueue.call_args.args
+                self.assertEqual(enqueue.call_args.kwargs["trigger"], "date")
+                worker(**enqueue.call_args.kwargs["kwargs"])
+            self.assertTrue(refresh.call_args.kwargs["requested_only"])
+            self.assertEqual(
+                self.scheduler.scheduler.get_job(cron.id).trigger, cron.trigger
+            )
+
     def _routing_fixture(self, database_url="sqlite:///:memory:"):
         """Create real scheduler states in a disposable database."""
         models = importlib.import_module("app.models")

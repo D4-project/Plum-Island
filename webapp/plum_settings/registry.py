@@ -281,6 +281,13 @@ SECTIONS = (
                 minimum=1,
             ),
             Setting(
+                "STATS_REFRESH_TIME",
+                "Nightly detection statistics (UTC)",
+                "02:00",
+                "Time to start calculating the last 30 days of web server and TLS statistics (HH:MM, UTC).",
+                kind="time",
+            ),
+            Setting(
                 "SCHEDULER_QUEUE_TARGET_JOBS_PER_PROFILE",
                 "Waiting queue target",
                 256,
@@ -684,6 +691,8 @@ def _validate_text(kind, value):
         "ERROR",
         "CRITICAL",
     }:
+        raise ValueError
+    elif kind == "time" and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
         raise ValueError
     elif kind == "prefix" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
         raise ValueError

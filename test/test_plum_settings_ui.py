@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test.test_security_permission_cleanup import SECURITY
 from test.test_ui_theme import UI_THEME
@@ -139,10 +139,18 @@ class PlumSettingsUiTest(unittest.TestCase):
                 self.app.jinja_env.cache.clear()
                 page = self.page()
                 self.assertEqual(page.count('class="settings-card"'), 12)
-                self.assertEqual(page.count("<strong>Default:</strong>"), 56)
-                self.assertEqual(page.count("<strong>Restart required:</strong>"), 55)
+                self.assertEqual(page.count("<strong>Default:</strong>"), 57)
+                self.assertEqual(page.count("<strong>Restart required:</strong>"), 56)
                 self.assertIn('name="PDNS_ENABLED"', page)
                 self.assertIn('name="MAP_ENABLED"', page)
+                self.assertRegex(
+                    page,
+                    r'(?s)name="STATS_REFRESH_TIME"[^>]*value="02:00"[^>]*type="time"',
+                )
+                self.assertIn(
+                    'data-calculate-stats="/plumsettings/calculate-statistics">Calculate now</button>',
+                    page,
+                )
                 self.assertNotIn("MAP_TILE_URL", page)
                 self.assertNotIn("MAP_TILE_ATTRIBUTION", page)
                 self.assertNotIn("LOG_ROTATION_DAYS", page)
@@ -203,11 +211,36 @@ class PlumSettingsUiTest(unittest.TestCase):
                     response = method("/plumsettings/")
                     self.assertIn(response.status_code, (302, 403))
                     self.assertNotIn(b"hidden-meili-credential", response.data)
+                response = self.client.post("/plumsettings/calculate-statistics")
+                self.assertIn(response.status_code, (302, 403))
         with self.app.test_request_context():
             login_user(self.operator)
             g.user = self.operator
             self.assertNotIn("Plum Settings", self.builder.sm.get_user_menu_access())
             self.assertFalse(self.builder.menu.find("Plum Settings").should_render())
+        self.assertEqual(self.runtime.store.desired()["revision"], "0")
+
+    def test_calculate_now_requires_csrf_and_preserves_unsaved_settings(self):
+        """Only an authorized POST can queue work; no configuration is submitted."""
+        self.login(self.admin)
+        path = "/plumsettings/calculate-statistics"
+        state = self.runtime.store.directory / "index"
+        dispatch = Mock()
+        with patch.object(
+            SETTINGS_VIEW, "state_directory", return_value=state
+        ), patch.dict(self.app.extensions, plum_dispatch_detection_stats=dispatch):
+            self.assertEqual(self.client.get(path).status_code, 405)
+            self.assertEqual(self.client.post(path).status_code, 400)
+            self.assertFalse(state.exists())
+            form = {**self.form(), "STATS_REFRESH_TIME": "12:45"}
+            first = self.client.post(path, data=form)
+            self.assertEqual(first.status_code, 202)
+            self.assertEqual(first.headers["Cache-Control"], "no-store")
+            self.assertIn("Calculation queued", first.json["message"])
+            second = self.client.post(path, data=form)
+            self.assertEqual(second.status_code, 200)
+            self.assertIn("already queued", second.json["message"])
+            dispatch.assert_called_once_with()
         self.assertEqual(self.runtime.store.desired()["revision"], "0")
 
     def test_save_validation_csrf_conflict_and_secret_retention(self):

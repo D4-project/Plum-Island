@@ -3,10 +3,12 @@
 import json
 
 try:
+    from .cipher_audit import port_pqc_result
     from .search_query import iter_criteria, query_expression
     from .tagrules import document_matches_criteria_groups, nse_output_by_script
     from .result_parser import has_indexed_tls_certificate
 except ImportError:
+    from cipher_audit import port_pqc_result
     from search_query import iter_criteria, query_expression
     from tagrules import document_matches_criteria_groups, nse_output_by_script
     from result_parser import has_indexed_tls_certificate
@@ -180,6 +182,8 @@ def build_scan_port(source, document, plan, previous=None, *, contributions=None
         open_tcp = protocol == "tcp" and state.get("state") == "open"
         summary = {
             "port": number,
+            "open": state.get("state") == "open",
+            "pqc": port_pqc_result(port),
             "protocol": protocol,
             "open_tcp_port": number if open_tcp else None,
             "ttl": state.get("reason_ttl"),

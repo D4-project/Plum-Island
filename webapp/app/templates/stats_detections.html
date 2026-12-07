@@ -1,0 +1,42 @@
+<h3>Detections · Last 30 days</h3>
+{% if not detections %}
+<p>No snapshot yet. The nightly calculation starts at {{ refresh_time }} UTC.</p>
+{% else %}
+<p>{{ detections.start }} – {{ detections.end }} · Updated {{ detections.published }} · Scheduled daily at {{ refresh_time }} UTC.</p>
+<p>Each open TCP port counts once per IP address in each chart. The latest identified web server or conclusive TLS audit within the window determines its category.</p>
+{% if detections.missing_sources %}<p role="status">Historical source data unavailable for {{ "{:,}".format(detections.missing_sources) }} observations. Coverage may be incomplete.</p>{% endif %}
+<div class="detection-charts">
+{% for key, title, note in [
+  ('web', 'Web servers', 'Other includes unidentified HTTP servers, ambiguous detections and products outside the six most frequent.'),
+  ('tls', 'Post-quantum TLS', 'Tested negative means the audit rejected the tested post-quantum groups. Unknown includes unaudited and inconclusive TLS ports.')
+] %}
+  {% set chart = detections[key] %}
+  <section class="stats-chart-panel" aria-labelledby="detection-{{ key }}">
+    <h4 id="detection-{{ key }}">{{ title }}</h4>
+    <p><strong>{{ "{:,}".format(chart.total) }}</strong> open ports</p>
+    {% if chart.total %}
+    <div class="detection-distribution">
+      <svg viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+        {% for slice in chart.slices if slice.count %}
+        {% if slice.count == chart.total %}<circle cx="50" cy="50" r="49" fill="{{ slice.color }}"/>
+        {% else %}<path d="{{ slice.path }}" fill="{{ slice.color }}"/>{% endif %}
+        {% endfor %}
+      </svg>
+      <table class="detection-legend" aria-label="{{ title }} distribution">
+        <thead><tr><th scope="col">Detection</th><th scope="col">Ports</th><th scope="col">Share</th></tr></thead>
+        <tbody>
+        {% for slice in chart.slices %}<tr>
+          <th scope="row"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="5" fill="{{ slice.color }}"/></svg> {{ slice.label }}</th>
+          <td>{{ "{:,}".format(slice.count) }}</td><td>{{ "%.1f"|format(slice.percent) }}%</td>
+        </tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="detection-note">{{ note }}</p>
+    {% else %}
+    <p>No matching open ports observed in this window.</p>
+    {% endif %}
+  </section>
+{% endfor %}
+</div>
+{% endif %}
