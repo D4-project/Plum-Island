@@ -3414,6 +3414,7 @@ def _build_due_report(report, run_at):
     per_ip_requested_fqdns = collect_report_requested_fqdns(
         indexer,
         results.get("results") or {},
+        results.get("requested_hostnames"),
     )
     pdns_warnings = []
     per_ip_pdns_fqdns = collect_report_passive_dns_fqdns(

@@ -32,16 +32,21 @@ DEFAULT_WORKERS = max(1, (os.cpu_count() or 1) - 1)
 try:
     from .split_meili_dump_by_port import (
         add_port_hash,
+        get_original_seen_times,
         port_document_uuid,
         strip_port_hash,
     )
 except ImportError:
     from split_meili_dump_by_port import (
         add_port_hash,
+        get_original_seen_times,
         port_document_uuid,
         strip_port_hash,
     )
 
+from domains import parse_hostname
+from index_generations import GenerationClient
+from requested_history import group_key, merge, source_names, validated
 
 def check_library():
     """Fail closed when the installed library lacks volatile-date masking."""
@@ -95,7 +100,7 @@ def load_history(path, doc, client):
         else str(path.with_suffix(".time"))
     )
     if client is not None:
-        data = client.hgetall(f"doc:{doc['id']}")
+        data = get_original_seen_times(client, doc)
     else:
         with path.with_suffix(".time").open(encoding="utf-8") as handle:
             data = json.load(handle)
@@ -128,7 +133,17 @@ def load_history(path, doc, client):
     first, last = bounds["first_seen"], bounds["last_seen"]
     if first > last:
         raise ValueError(f"{source} has first_seen after last_seen for {path}")
-    return first, last, fallbacks
+    names = source_names(doc["body"])
+    domains = {fields["domain"] for name in names if (fields := parse_hostname(name))}
+    source_stamp = doc["body"].get("endtime")
+    if source_stamp in (None, ""):
+        source_stamp = doc["body"].get("starttime")
+    observed = None if source_stamp in (None, "") else timestamp(source_stamp)
+    history = merge(
+        validated(data.get("requested_history", {})),
+        {group_key(names, domains): [observed, observed]},
+    )
+    return first, last, fallbacks, history
 
 
 def validate_document(doc):
@@ -170,22 +185,23 @@ def hashed_port_documents(doc):
     return list(port_documents(doc))
 
 
-def merge_document(connection, doc, first, last):
+def merge_document(connection, doc, first, last, history):
     """Accumulate bounds on disk and select newest payload, independent of order."""
     observed = timestamp(doc["body"].get("endtime", last))
     # Preserve port key order: the library hashes its JSON serialization as-is.
     payload = json.dumps(doc, ensure_ascii=False)
     row = connection.execute(
-        "SELECT observed, payload, first_seen, last_seen FROM reports WHERE uid=?",
+        "SELECT observed, payload, first_seen, last_seen, history FROM reports WHERE uid=?",
         (doc["id"],),
     ).fetchone()
     if row:
         if (observed, payload) < (row[0], row[1]):
             observed, payload = row[0], row[1]
         first, last = min(first, row[2]), max(last, row[3])
+        history = merge(json.loads(row[4]), history)
     connection.execute(
-        "INSERT OR REPLACE INTO reports VALUES (?, ?, ?, ?, ?)",
-        (doc["id"], observed, payload, first, last),
+        "INSERT OR REPLACE INTO reports VALUES (?, ?, ?, ?, ?, ?)",
+        (doc["id"], observed, payload, first, last, json.dumps(history)),
     )
 
 
@@ -203,14 +219,21 @@ def read_documents(path):
 def write_dump(connection, output):
     """Publish a fresh importable dump only after complete input validation."""
     output.mkdir(parents=True, exist_ok=False)
-    for uid, payload, first, last in connection.execute(
-        "SELECT uid, payload, first_seen, last_seen FROM reports ORDER BY uid"
+    for uid, payload, first, last, history in connection.execute(
+        "SELECT uid, payload, first_seen, last_seen, history FROM reports ORDER BY uid"
     ):
         folder = output / uid[0]
         folder.mkdir(exist_ok=True)
         (folder / f"{uid}.json").write_text(payload, encoding="utf-8")
         (folder / f"{uid}.time").write_text(
-            json.dumps({"first_seen": first, "last_seen": last}), encoding="utf-8"
+            json.dumps(
+                {
+                    "first_seen": first,
+                    "last_seen": last,
+                    "requested_history": json.loads(history),
+                }
+            ),
+            encoding="utf-8",
         )
     # JSONL is intentionally not matched by the importer's *.json discovery.
     with (output / "uid-map.jsonl").open("w", encoding="utf-8") as handle:
@@ -248,7 +271,7 @@ def prepare(
         try:
             connection.execute(
                 "CREATE TABLE reports(uid TEXT PRIMARY KEY, observed INTEGER, "
-                "payload TEXT, first_seen INTEGER, last_seen INTEGER)"
+                "payload TEXT, first_seen INTEGER, last_seen INTEGER, history TEXT)"
             )
             connection.execute(
                 "CREATE TABLE mapping(old_uid TEXT, new_uid TEXT, PRIMARY KEY(old_uid, new_uid))"
@@ -266,15 +289,15 @@ def prepare(
                         )
                     for doc in docs:
                         validate_document(doc)
-                        first, last, fallbacks = load_history(path, doc, client)
-                        yield doc, first, last, bool(fallbacks)
+                        yield doc, load_history(path, doc, client)
 
-            def consume(doc_id, first, last, fallback, migrated_docs):
+            def consume(doc_id, metadata, migrated_docs):
                 nonlocal progress_at
+                first, last, fallback, history = metadata
                 if fallback:
                     summary["history_fallback_documents"] += 1
                 for migrated in migrated_docs:
-                    merge_document(connection, migrated, first, last)
+                    merge_document(connection, migrated, first, last, history)
                     connection.execute(
                         "INSERT OR IGNORE INTO mapping VALUES (?, ?)",
                         (doc_id, migrated["id"]),
@@ -291,10 +314,8 @@ def prepare(
                     progress_at = time.monotonic()
 
             if workers == 1:
-                for doc, first, last, fallback in source_documents():
-                    consume(
-                        doc["id"], first, last, fallback, hashed_port_documents(doc)
-                    )
+                for doc, metadata in source_documents():
+                    consume(doc["id"], metadata, hashed_port_documents(doc))
             else:
                 # Keep at most two reports per worker in flight; only the parent
                 # reads Kvrocks and writes SQLite. Ordered consumption bounds RAM.
@@ -302,15 +323,15 @@ def prepare(
                 with ProcessPoolExecutor(
                     max_workers=workers, mp_context=multiprocessing.get_context("spawn")
                 ) as executor:
-                    for doc, first, last, fallback in source_documents():
+                    for doc, metadata in source_documents():
                         future = executor.submit(hashed_port_documents, doc)
-                        pending.append((future, doc["id"], first, last, fallback))
+                        pending.append((future, doc["id"], metadata))
                         if len(pending) >= workers * 2:
-                            future, doc_id, first, last, fallback = pending.popleft()
-                            consume(doc_id, first, last, fallback, future.result())
+                            future, doc_id, metadata = pending.popleft()
+                            consume(doc_id, metadata, future.result())
                     while pending:
-                        future, doc_id, first, last, fallback = pending.popleft()
-                        consume(doc_id, first, last, fallback, future.result())
+                        future, doc_id, metadata = pending.popleft()
+                        consume(doc_id, metadata, future.result())
             if not summary["source_documents"]:
                 raise ValueError("No documents found; refusing empty migration")
             connection.commit()
@@ -412,7 +433,7 @@ def main(argv=None):
             args.input_dir,
             args.output_dir,
             dry_run=args.dry_run,
-            client=client,
+            client=GenerationClient(client) if client is not None else None,
             work_dir=args.work_dir,
             workers=args.workers,
         )

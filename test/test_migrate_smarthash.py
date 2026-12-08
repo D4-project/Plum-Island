@@ -78,7 +78,11 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(saved["body"]["endtime"], 200)
         self.assertEqual(
             json.loads(paths[0].with_suffix(".time").read_text()),
-            {"first_seen": 1, "last_seen": 500},
+            {
+                "first_seen": 1,
+                "last_seen": 500,
+                "requested_history": {"[[],[]]": [100, 200]},
+            },
         )
         self.assertEqual(
             len((self.output / "uid-map.jsonl").read_text().splitlines()), 2
@@ -89,6 +93,37 @@ class MigrationTests(unittest.TestCase):
         other = self.root / "other"
         migration.prepare(self.source, other)
         self.assertEqual(json.loads(next(other.rglob("*.json")).read_text()), saved)
+
+    def test_rehash_keeps_names_from_companions_and_each_colliding_source(self):
+        """One retained payload can represent several observed requested names."""
+        for name, stamp in (("a", 100), ("b", 200)):
+            doc = self.document(name, stamp)
+            doc["body"]["hostnames"] = [{"type": "user", "name": name + ".example.org"}]
+            source = self.write(doc, 10, 300)
+            if name == "a":
+                source.with_suffix(".time").write_text(
+                    json.dumps(
+                        {
+                            "first_seen": 10,
+                            "last_seen": 300,
+                            "requested_history": {
+                                '[["old.example.org"],["example.org"]]': [15, 20]
+                            },
+                        }
+                    )
+                )
+        migration.prepare(self.source, self.output)
+        history = json.loads(next(self.output.rglob("*.time")).read_text())[
+            "requested_history"
+        ]
+        self.assertEqual(
+            history,
+            {
+                '[["old.example.org"],["example.org"]]': [15, 20],
+                '[["a.example.org"],["example.org"]]': [100, 100],
+                '[["b.example.org"],["example.org"]]': [200, 200],
+            },
+        )
 
     def test_second_migration_keeps_ids(self):
         """Serialization of the migrated dump must not reorder hashed keys."""
@@ -168,32 +203,46 @@ class MigrationTests(unittest.TestCase):
         path = self.write(self.document("first", 100))
         path.with_suffix(".time").unlink()
         client = mock.Mock()
+        client.get.return_value = None
         client.hgetall.return_value = {"first_seen": "10", "last_seen": "30"}
         migration.prepare(self.source, self.output, client=client)
-        self.assertEqual(client.mock_calls, [mock.call.hgetall("doc:first")])
+        self.assertEqual(
+            client.mock_calls,
+            [mock.call.hgetall("doc:first"), mock.call.get("requested_history:first")],
+        )
 
     def test_missing_kvrocks_history_uses_json_scan_times(self):
         self.write(self.document("first", 100))
         client = mock.Mock()
+        client.get.return_value = None
         client.hgetall.return_value = {}
         summary = migration.prepare(self.source, self.output, client=client)
         self.assertEqual(summary["history_fallback_documents"], 1)
         companion = next(self.output.rglob("*.time"))
         self.assertEqual(
             json.loads(companion.read_text()),
-            {"first_seen": 99, "last_seen": 100},
+            {
+                "first_seen": 99,
+                "last_seen": 100,
+                "requested_history": {"[[],[]]": [100, 100]},
+            },
         )
 
     def test_partial_kvrocks_history_uses_only_missing_json_bound(self):
         self.write(self.document("first", 100))
         client = mock.Mock()
+        client.get.return_value = None
         client.hgetall.return_value = {"first_seen": "10"}
         summary = migration.prepare(self.source, self.output, client=client)
         self.assertEqual(summary["history_fallback_documents"], 1)
         companion = next(self.output.rglob("*.time"))
         self.assertEqual(
             json.loads(companion.read_text()),
-            {"first_seen": 10, "last_seen": 100},
+            {
+                "first_seen": 10,
+                "last_seen": 100,
+                "requested_history": {"[[],[]]": [100, 100]},
+            },
         )
 
     def test_json_starttime_can_supply_both_missing_bounds(self):
@@ -201,12 +250,17 @@ class MigrationTests(unittest.TestCase):
         del doc["body"]["endtime"]
         self.write(doc)
         client = mock.Mock()
+        client.get.return_value = None
         client.hgetall.return_value = {}
         migration.prepare(self.source, self.output, client=client)
         companion = next(self.output.rglob("*.time"))
         self.assertEqual(
             json.loads(companion.read_text()),
-            {"first_seen": 99, "last_seen": 99},
+            {
+                "first_seen": 99,
+                "last_seen": 99,
+                "requested_history": {"[[],[]]": [99, 99]},
+            },
         )
 
     def test_no_kvrocks_or_json_dates_still_aborts(self):
@@ -215,6 +269,7 @@ class MigrationTests(unittest.TestCase):
         del doc["body"]["endtime"]
         self.write(doc)
         client = mock.Mock()
+        client.get.return_value = None
         client.hgetall.return_value = {}
         with self.assertRaisesRegex(ValueError, "JSON body.endtime fallback"):
             migration.prepare(self.source, self.output, client=client)
@@ -299,7 +354,7 @@ class MigrationTests(unittest.TestCase):
             socket_timeout=10,
             socket_connect_timeout=10,
         )
-        self.assertIs(prepare.call_args.kwargs["client"], redis_client.return_value)
+        self.assertIs(prepare.call_args.kwargs["client"].raw, redis_client.return_value)
         self.assertEqual(prepare.call_args.kwargs["workers"], migration.DEFAULT_WORKERS)
         redis_client.return_value.close.assert_called_once()
 
@@ -418,7 +473,8 @@ class ImportSafetyTests(unittest.TestCase):
                 importer.index_kvrocks, "KVrocksIndexer", normalizer
             ):
                 self.assertEqual(
-                    importer.load_time_snapshot(output), {doc["id"]: (100, 200)}
+                    importer.load_time_snapshot(output),
+                    {doc["id"]: (100, 200, {"[[],[]]": [100, 200]})},
                 )
 
     def test_incomplete_kvrocks_rebuild_fails(self):

@@ -442,8 +442,14 @@ the source report. Search results show the TCP ports supported by the matching
 predicate. Opening an observation on `/ip` loads its banners and certificates.
 
 Filtered scan preparation freezes its rolling `since` window when a cycle
-starts. It reads `last_seen_index` newest first and never walks observations
-older than that window. Candidate IP/FQDN and port sets, the replay cursor and
+starts. Kvrocks supplies all timestamps used to select targets. Each recorded
+requested-hostname group qualifies on its own last observation. A group with
+an unknown timestamp is skipped. Legacy UIDs without group history use the
+UID's indexed `last_seen`. Only after a match passes the time filter can a
+missing port summary trigger a Meilisearch read to verify the port.
+
+The worker reads the Kvrocks time indexes newest first within that window.
+Candidate IP/FQDN and port sets, the replay cursor and
 grouping state live temporarily in Kvrocks. SQLite receives only cycle updates
 and the final scanner jobs. Job UIDs are deterministic for one prepared slice,
 so a restart between the SQL commit and the Kvrocks acknowledgement cannot
@@ -458,3 +464,24 @@ Migration 36 closes filtered cycles using the former SQLite preparation table,
 cancels their waiting jobs and preserves jobs already assigned to agents. Each
 enabled filtered profile starts a fresh cycle immediately. Its next cycles use
 the configured minimum frequency as usual.
+
+### Requested hostnames on shared port captures
+
+Reconciliation preserves one `first_seen` / `last_seen` pair for each port
+document UID. Reports with the same IP, port and port hash extend that same
+interval, including reports made under different requested hostnames.
+See the formulas for the port hash and UID in [Document identity](kvrocks_objects.md#document-identity).
+
+Meilisearch retains one raw document for a shared UID. Its `type=user`
+entries identify the names requested in that particular report. An older
+report for another name can have the same UID. Recovering that association
+requires evidence such as the Kvrocks hostname history or a retained job
+report. The UID's two dates alone cannot reconstruct it.
+
+When available, timestamps for a group of requested names describe that
+group's observations. When a report arrives during a rebuild, journal replay
+merges its dates with the per-name dates already recovered in Kvrocks.
+A missing group timestamp can affect a date-filtered
+hostname lookup even when the UID's own bounds are intact. Discovery
+`show_ip` exposes `source_scope_matches` so clients can check whether the
+retained raw document belongs to the selected hostname.

@@ -191,7 +191,21 @@ def build_scan_port(source, document, plan, previous=None, *, contributions=None
     else:
         return None
     summary["revision"] = plan.snapshot["revision"]
-    if summary["open_tcp_port"] is not None:
+    groups = document.get("_requested_history", {})
+    if (
+        summary["open_tcp_port"] is not None
+        and plan.uses_requested_names
+        and len(groups) > 1
+    ):
+        tags, rules = set(), set()
+        for key in groups:
+            names, domains = json.loads(key)
+            scoped = dict(document, fqdn_requested=names, domain_requested=domains)
+            proven, nse = _prove_tags(source, scoped, plan, previous, contributions)
+            tags.update(proven)
+            rules.update(nse)
+        summary.update(tags=sorted(tags), nse_rules=sorted(rules))
+    elif summary["open_tcp_port"] is not None:
         summary["tags"], summary["nse_rules"] = _prove_tags(
             source, document, plan, previous, contributions
         )

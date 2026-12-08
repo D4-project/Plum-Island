@@ -449,6 +449,104 @@ class ReconciliationIntegrationTest(ReconciliationCase):
         self.assertEqual(current.smembers("tag:proto:https"), set())
         self.assertEqual(current.smembers("ports:one"), {"443"})
 
+    def test_replay_preserves_hostname_dates_recovered_during_first_migration(self):
+        """A concurrent report and a retried replay retain the recovered date."""
+        uid = "legacy-hostnames"
+        a, b = "a.example.org", "b.example.org"
+        original = source(uid, endtime=100)
+        original["body"]["hostnames"] = [{"type": "user", "name": a}]
+        self.documents[uid] = original
+        parent = GenerationClient(self.raw, "", writable=True)
+        parent.hset(
+            f"doc:{uid}",
+            mapping={"ip": original["ip"], "first_seen": 50, "last_seen": 100},
+        )
+        parent.sadd("all_uids", uid)
+        parent.sadd(f"fqdn_requesteds:{uid}", a)
+        parent.sadd(f"domain_requesteds:{uid}", "example.org")
+        queue_snapshot(self.raw, self.first, full=True)
+        worker = self.worker()
+        self.assertTrue(worker.start())
+        self.scan(worker)
+
+        incoming = source(uid, endtime=200)
+        incoming["body"]["hostnames"] = [{"type": "user", "name": b}]
+        ingest_sources(self.raw, [incoming], self.first)
+        self.meili.reset_mock()
+        self.assertFalse(worker.replay_batch())
+        # Replay the same entry as after a write whose checkpoint was lost.
+        worker.checkpoint(journal_offset=0)
+        self.assertFalse(worker.replay_batch())
+        self.assertTrue(worker.replay_batch())
+
+        active = GenerationClient(self.raw)
+        history = json.loads(active.get(f"requested_history:{uid}"))
+        groups = {tuple(json.loads(key)[0]): bounds for key, bounds in history.items()}
+        self.assertEqual(groups, {(a,): [100, 100], (b,): [200, 200]})
+        for key, (_, last) in history.items():
+            self.assertEqual(
+                active.zscore("requested_group_last_seen", f"{uid}|{key}"), last
+            )
+        self.assertEqual(
+            active.hmget(f"doc:{uid}", ["first_seen", "last_seen"]), ["50", "200"]
+        )
+        self.meili.get_document.assert_not_called()
+
+    def test_requested_history_survives_cutover_replay_and_delete(self):
+        uid = "shared"
+
+        def report(name, when):
+            item = source(uid, endtime=when)
+            item["body"]["hostnames"] = [{"type": "user", "name": name}] if name else []
+            return item
+
+        a = report("a.example.org", 100)
+        b = report("b.example.org", 200)
+        direct = report("", 300)
+        state = snapshot(
+            [
+                ("a", "fqdn_requested:a.example.org", ["type:a"]),
+                (
+                    "both",
+                    "fqdn_requested:a.example.org AND fqdn_requested:b.example.org",
+                    ["type:pair"],
+                ),
+            ]
+        )
+        self.documents[uid] = b
+        ingest_sources(self.raw, [a, b, a], state)
+        queue_snapshot(self.raw, state, full=True)
+        worker = self.worker()
+        self.assertTrue(worker.start())
+        self.scan(worker)
+        self.documents[uid] = direct
+        ingest_sources(self.raw, [direct], state)
+        self.assertFalse(worker.replay_batch())
+        self.assertTrue(worker.replay_batch())
+        active = GenerationClient(self.raw)
+        history = json.loads(active.get(f"requested_history:{uid}"))
+        self.assertEqual(
+            {tuple(json.loads(key)[0]): bounds for key, bounds in history.items()},
+            {
+                ("a.example.org",): [100, 100],
+                ("b.example.org",): [200, 200],
+                (): [300, 300],
+            },
+        )
+        self.assertEqual(active.smembers(f"tags:{uid}"), {"type:a"})
+        self.assertEqual(active.smembers("fqdn_requested:a.example.org"), {uid})
+        delete_capture(self.raw, uid)
+        self.assertFalse(active.get(f"requested_history:{uid}"))
+        self.assertFalse(active.smembers("fqdn_requested:a.example.org"))
+        self.assertFalse(
+            any(
+                member.startswith(uid + "|")
+                for member in active.zrange("requested_group_last_seen", 0, -1)
+            )
+        )
+        ingest_sources(self.raw, [b], state)
+        self.assertEqual(active.smembers(f"fqdn_requesteds:{uid}"), {"b.example.org"})
+
     def test_ingestion_during_build_is_replayed_before_switch(self):
         """Ingestion during build is replayed before switch."""
         queue_snapshot(self.raw, self.first)

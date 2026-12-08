@@ -19,6 +19,8 @@ except ImportError:
 
 from index_generations import GenerationClient, generation_prefix
 from kvrocks import KVrocksIndexer
+import requested_history
+from requested_search import RequestedMatches
 from search_debug import profile_search_page
 from search_limit import LimitedIPSearch, split_result_limit
 from search_plan import CandidatePlanner
@@ -147,7 +149,7 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
         exclusive = str(maximum).startswith("(")
         upper = float(str(maximum).lstrip("("))
         rows = sorted(
-            self.sorted_sets[key].items(),
+            self.sorted_sets.get(key, {}).items(),
             key=lambda row: (row[1], row[0]),
             reverse=True,
         )
@@ -161,6 +163,11 @@ class MemoryClient:  # pylint: disable=too-many-instance-attributes
     def sscan_iter(self, key, count=10):
         self.direct_reads.append(("sscan", key, count))
         return iter(self.sets.get(key, ()))
+
+    def sscan(self, key, cursor=0, count=10):
+        members = sorted(self.sscan_iter(key, count=count))
+        end = cursor + count
+        return (end if end < len(members) else 0), members[cursor:end]
 
     def execute_command(self, command, key, *args, **options):
         """Same dispatch point used by the real protocol client."""
@@ -800,6 +807,8 @@ def isolated_search_view(indexer):
     ]
     module = ast.fix_missing_locations(ast.Module(body=[view], type_ignores=[]))
     namespace = {
+        "RequestedMatches": RequestedMatches,
+        "requested_history": requested_history,
         "time": time,
         "shlex": shlex,
         "profile_search_page": profile_search_page,

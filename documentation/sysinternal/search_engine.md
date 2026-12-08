@@ -110,7 +110,10 @@ rule definitions. Do not route structured filters through Meilisearch as a fallb
 
 ### Preparing the indexed document
 
-Plum uses the port `hsh256` from nmap2json to derive the observation UID.
+Plum derives the observation UID from the IP, port number and normalized port
+hash. Several requested FQDNs can therefore share one UID and its single
+`first_seen` / `last_seen` pair. See [Document identity](../kvrocks_objects.md#document-identity).
+
 The response TTL can vary widely as network routes and hop counts change,
 even for the same service. For Nmap and Masscan, nmap2json excludes nonzero
 `reason_ttl` from the port and host hash inputs. A TTL of zero stays in the

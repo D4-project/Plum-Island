@@ -291,10 +291,15 @@ def collect_report_tags(indexer, results):
     return per_ip_tags
 
 
-def collect_report_requested_fqdns(indexer, results):
+def collect_report_requested_fqdns(indexer, results, requested_names=None):
     """
     Collect per-IP user-requested FQDNs from Kvrocks fqdn_requested indexes.
     """
+    if requested_names is not None:
+        return {
+            ip: sorted({name for uid in uids for name in requested_names.get(uid, ())})
+            for ip, uids in results.items()
+        }
     per_ip_fqdns = {}
     for ip, uids in (results or {}).items():
         ip_fqdns = set()

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from app.utils.index_generations import CONTROL, lease_reader_generation, pinned_read
 from app.utils.kvrocks import KVrocksIndexer
+from app.utils.requested_search import RequestedMatches
 from app.utils.search_plan import CandidatePlanner
 
 logger = logging.getLogger(__name__)
@@ -21,8 +22,12 @@ RESULT_TTL = 3600
 def count_ips(indexer, criteria, window, limit, progress):
     """Count matching UID-to-IP mappings in the inclusive last_seen window."""
     planner = CandidatePlanner(indexer, criteria)
-    ips = set()
-    observations = examined = offset = 0
+    scoped = RequestedMatches.load(
+        indexer, criteria, window["from_ts"], window["to_ts"], progress=progress
+    )
+    ips = set(scoped.rows)
+    observations = sum(map(len, scoped.rows.values()))
+    examined = offset = 0
     upper = window["to_ts"]
     while True:
         progress(examined)
@@ -37,7 +42,9 @@ def count_ips(indexer, criteria, window, limit, progress):
         if not entries:
             break
         matched = planner.execute_batch(uid for uid, _ in entries)
-        groups = indexer.get_ip_from_uids(matched)
+        groups = indexer.get_ip_from_uids(
+            matched - scoped.shared if scoped.shared else matched
+        )
         examined += len(entries)
         ips.update(groups)
         observations += sum(map(len, groups.values()))
@@ -56,9 +63,11 @@ def count_ips(indexer, criteria, window, limit, progress):
         )
         upper = oldest
     return {
-        "count": len(ips),
-        "matched_observations": observations,
-        "limit_reached": False,
+        "count": min(len(ips), limit) if limit is not None else len(ips),
+        "matched_observations": (
+            None if limit is not None and len(ips) >= limit else observations
+        ),
+        "limit_reached": limit is not None and len(ips) >= limit,
         "observations_examined": examined,
     }
 

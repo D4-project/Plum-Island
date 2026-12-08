@@ -58,6 +58,8 @@ def code_revision():
                 "kvrocks_document_index.py",
                 "mutils.py",
                 "ptr_index.py",
+                "requested_history.py",
+                "scan_ports.py",
             )
         }
     )
@@ -127,6 +129,13 @@ class RulePlan:
         self.nse_body_rules = {
             rule_id for rule_id, rule in self.rules.items() if rule["uses_nse_body"]
         }
+        self.uses_requested_names = any(
+            field.removeprefix("!").split(".")[0]
+            in {"fqdn_requested", "domain_requested"}
+            for rule in self.rules.values()
+            for group in iter_criteria(rule["criteria_groups"])
+            for field in group
+        )
         self._validate_header_collection()
 
     def _find_changed(self, previous):
@@ -208,6 +217,19 @@ class RulePlan:
         """Retain unchanged contributions and evaluate changed rules in DAG order."""
         if source is not None and self.needs_nse_source(previous, force):
             document = dict(document, nse_body=nse_output_by_script(source))
+        groups = document.get("_requested_history", {})
+        if self.uses_requested_names and len(groups) > 1:
+            tags, contributions = set(), {}
+            for key in groups:
+                names, domains = json.loads(key)
+                scoped = dict(document, fqdn_requested=names, domain_requested=domains)
+                found, rules = self._evaluate(scoped, {}, True)
+                tags.update(found)
+                contributions.update(rules)
+            return sorted(tags), contributions
+        return self._evaluate(document, previous, force)
+
+    def _evaluate(self, document, previous, force):
         force = force or previous is None
         previous = previous or {}
         contributions = {}

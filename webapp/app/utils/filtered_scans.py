@@ -37,6 +37,7 @@ from app.utils.scan_ports import (
     query_can_prove_port,
 )
 from app.utils.search_existence import (
+    GroupEvidence,
     chronological_observation_batches,
     observation_batches,
 )
@@ -152,18 +153,45 @@ def _page_candidates(  # pylint: disable=too-many-arguments,too-many-positional-
     direct_fields = DIRECT_PORT_FIELDS
     if not query_can_prove_port(criteria):
         direct_fields = direct_fields | REQUESTED_HOST_FIELDS
+    # A UID may occur once per historical group on this page. Keep proofs
+    # separate when different Boolean branches match the same UID.
+    if len({uid for uid, _, _ in observations}) != len(observations):
+        return [
+            row
+            for entry in observations
+            for row in _page_candidates(
+                indexer,
+                meili_index,
+                plan,
+                [entry],
+                criteria,
+                parser_config,
+                selection,
+                rules_holder,
+                options,
+            )
+        ]
     proven = proven_indexed_ports(indexer.r, plan, observations, direct_fields)
     hostnames = indexer.get_requested_hostnames_for_uids(
         [uid for uid, ports in proven.items() if ports]
     )
     found = []
-    for uid, ip, _predicates in observations:
+    for uid, ip, predicates in observations:
         if uid in proven:
             ports = proven[uid]
             if not ports:
                 continue
             targets = eligible_targets(
-                _configured_targets(ip, hostnames.get(uid, []), exact, networks),
+                _configured_targets(
+                    ip,
+                    (
+                        predicates.target_names
+                        if isinstance(predicates, GroupEvidence)
+                        else hostnames.get(uid, [])
+                    ),
+                    exact,
+                    networks,
+                ),
                 options,
             )
         else:
@@ -179,6 +207,18 @@ def _page_candidates(  # pylint: disable=too-many-arguments,too-many-positional-
                 for item in (document.get("body") or {}).get("hostnames") or []
                 if isinstance(item, dict) and item.get("type") == "user"
             ]
+            if isinstance(predicates, GroupEvidence):
+                names = predicates.target_names
+                body = document.get("body") or {}
+                entries = [
+                    item
+                    for item in body.get("hostnames") or ()
+                    if item.get("type") != "user"
+                ]
+                entries.extend(
+                    {"name": name, "type": "user"} for name in predicates.names
+                )
+                document = dict(document, body=dict(body, hostnames=entries))
             targets = eligible_targets(
                 _configured_targets(document.get("ip"), names, exact, networks), options
             )

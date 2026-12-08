@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from functools import partial, wraps
+from app.utils.requested_history import source_matches
 import ipaddress
 import json
 import logging
@@ -403,6 +404,10 @@ class DiscoveryApi(BaseApi):
                     **timestamps[uid],
                     "tags": sorted(normalize_tags(indexer.r.smembers(f"tags:{uid}"))),
                     "document": loaded[0],
+                    "requested_hostname": hostname or None,
+                    "source_scope_matches": (
+                        source_matches(loaded[0], hostname) if loaded[0] else None
+                    ),
                     "warning": loaded[1],
                 }
             )

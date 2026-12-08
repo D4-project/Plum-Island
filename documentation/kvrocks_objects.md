@@ -14,15 +14,35 @@ This page documents the current key model used by `webapp/app/utils/kvrocks.py` 
 
 ## Document identity
 
-Each parsed scan result has:
+Plum stores one observation document per distinct port result. The scheduler
+computes two values when it splits a scan report by port.
 
-- `uid`: unique document identifier
-- `ip`: host IP address
-- `first_seen`: earliest known observation timestamp
-- `last_seen`: latest known observation timestamp
+| Value | Inputs |
+| --- | --- |
+| `hsh256` | SHA-256 of the normalized port object, including its number and normalized response data |
+| `uid` | UUIDv5 in the DNS namespace over the string `{ip}:{portid}:{hsh256}` |
 
-Timestamps are stored as Unix epoch seconds.
-Inputs may be epoch seconds, epoch milliseconds, or ISO timestamps; they are normalized before indexing.
+The requested FQDN is host-level metadata in `body.hostnames` (`type=user`).
+Changing only that field leaves both values unchanged. A change to hashed
+port data, such as a different TLS certificate, can produce a new UID on the
+same IP and port. See the [scheduler implementation](../webapp/app/scheduler.py).
+
+**One UID has one pair of observation bounds.** Kvrocks stores the IP and
+the earliest known `first_seen` and latest known `last_seen` in `doc:{uid}`.
+The two date indexes mirror those same bounds in Unix epoch seconds.
+The indexer accepts epoch seconds, epoch milliseconds and ISO timestamps.
+Repeated or out-of-order observations extend the interval with the minimum
+and maximum known timestamps.
+
+For example, suppose `a.example.org` is observed at 10:00 UTC and
+`b.example.org` at 11:00 UTC on the same day. If both observations have
+the same IP, port and port hash, they share one UID with `first_seen` at
+10:00 and `last_seen` at 11:00. Those two values alone cannot tell which
+name was requested at either time.
+
+Adding the requested hostname to the UID formula would give these two names
+separate IDs. Migrating their dates accurately would require observations
+that still identify the requested name and its timestamp.
 
 ## Core keys
 

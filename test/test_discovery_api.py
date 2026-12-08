@@ -254,6 +254,7 @@ class DiscoveryApiTest(unittest.TestCase):
             "old": ["example.org"],
         }
         backend.r.smembers.return_value = {"proto:http"}
+        backend.r.pipeline.return_value.execute.return_value = [None] * 3
         with patch.object(api, "KVrocksIndexer", return_value=backend), patch.object(
             api.client, "index"
         ), patch.object(

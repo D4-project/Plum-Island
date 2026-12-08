@@ -11,6 +11,8 @@ from threading import Lock
 from uuid import uuid4
 
 try:
+    from .domains import parse_hostname
+    from . import requested_history
     from .kvrocks import KVrocksIndexer
     from .mutils import normalized_field_values
     from .ptr_index import merge_ptr_history, ptr_history_key
@@ -22,12 +24,15 @@ try:
         GUI_SEARCH_RECENT,
         GenerationClient,
         file_lock,
+        generation_prefix,
         read_json,
         write_json,
     )
     from .tag_reconciliation import RulePlan, code_revision, fingerprint
     from .result_parser import parse_json, prepare_kvrocks_document
 except ImportError:
+    from domains import parse_hostname
+    import requested_history
     from kvrocks import KVrocksIndexer
     from mutils import normalized_field_values
     from ptr_index import merge_ptr_history, ptr_history_key
@@ -39,6 +44,7 @@ except ImportError:
         GUI_SEARCH_RECENT,
         GenerationClient,
         file_lock,
+        generation_prefix,
         read_json,
         write_json,
     )
@@ -137,28 +143,32 @@ def load_document(client, uid, *, preserve_storage=False):
     return _load_documents(client, [uid], preserve_storage=preserve_storage)[0]
 
 
-def _load_documents(client, uids, *, preserve_storage=False):
+def _load_documents(client, uids, *, preserve_storage=False, fields=FIELDS):
     """Fetch before-images together, in journal order."""
     pipe = client.pipeline(transaction=False)
     for uid in uids:
         pipe.hgetall(f"doc:{uid}")
-        for field in FIELDS:
+        for field in fields:
             pipe.smembers(f"{field}s:{uid}")
         pipe.get(f"contributions:{uid}")
         pipe.hgetall(f"ptr_seen:{uid}")
+        pipe.get(f"requested_history:{uid}")
     values = iter(pipe.execute())
     documents = []
     for uid in uids:
         document = dict(next(values), uid=uid, id=uid)
-        document.update((field, sorted(next(values))) for field in FIELDS)
+        document.update((field, sorted(next(values))) for field in fields)
         if not preserve_storage:
             document.pop("nse_marker", None)
-            if not document["engine"]:
+            if "engine" in document and not document["engine"]:
                 document["engine"] = ["nmap"]
         document["_contributions"] = json.loads(next(values) or "{}")
         history = next(values) or {}
         if history:
             document["_ptr_seen"] = merge_ptr_history(history)
+        groups = next(values)
+        if groups:
+            document["_requested_history"] = json.loads(groups)
         documents.append(document)
     return documents
 
@@ -176,8 +186,20 @@ def parsed_source(source, snapshot):
     return prepare_kvrocks_document(source, parsed, tag_rules=[])
 
 
-def merge_history(document, before):
+def merge_history(document, before, parser=None, *, staged_groups=None):
     """Merge source dates with accumulated Kvrocks history, never overwrite it."""
+    observed = KVrocksIndexer.requested_groups(document)
+    document["_requested_history"] = requested_history.merge(
+        requested_history.observation(before, (None, None)) if before.get("ip") else {},
+        staged_groups or {},
+        observed,
+    )
+    if parser is not None:
+        document["_requested_history"] = requested_history.reparse_domains(
+            document["_requested_history"],
+            lambda name: parse_hostname(name, parser.get("TLDADD", ())),
+        )
+        document["_replace_requested_history"] = True
     first, last = KVrocksIndexer.merged_seen_range(document, before)
     if first is not None:
         document.update(first_seen=first, last_seen=last)
@@ -189,6 +211,7 @@ def unchanged_capture_fields(before, document):
     """Compare the structural values the full Kvrocks writer would store."""
     if (
         before.get("ip") != document["ip"]
+        or before.get("_requested_history") != document.get("_requested_history")
         or "nse_marker" in before
         or before.get("_ptr_seen", {}) != KVrocksIndexer.document_ptr_history(document)
     ):
@@ -207,8 +230,16 @@ def unchanged_capture_fields(before, document):
         if any(str(value).strip().lower() == "masscan" for value in engines)
         else []
     )
+    fields = (
+        dict(
+            document,
+            **requested_history.members(document.get("_requested_history", {})),
+        )
+        if document.get("_requested_history")
+        else document
+    )
     return before["engine"] == stored_engine and all(
-        set(before[field]) == set(normalized_field_values(document.get(field, [])))
+        set(before[field]) == set(normalized_field_values(fields.get(field, [])))
         for field in CAPTURE_FIELDS
     )
 
@@ -425,7 +456,13 @@ def ingest_sources(
                 interactive = bool(recent)
                 batch = prepared[:1] if interactive else prepared
                 _ingest_batch(
-                    raw, generation, plan.snapshot, batch, drift, journal_live
+                    raw,
+                    generation,
+                    plan.snapshot,
+                    batch,
+                    drift,
+                    journal_live,
+                    plan=plan,
                 )
             count = len(batch)
             offset += count
@@ -434,15 +471,22 @@ def ingest_sources(
                 on_batch(count, interactive)
 
 
-def _ingest_batch(raw, generation, snapshot, batch, rule_drift, journal_live_rules):
+def _ingest_batch(
+    raw, generation, snapshot, batch, rule_drift, journal_live_rules, *, plan
+):
     """Caller owns the write barrier. Keep journal-before-write and input order."""
     client = GenerationClient(raw, generation, writable=True)
     job = read_json(raw, "job")
     documents = [document for _, document, _ in batch]
     uids = [document["uid"] for document in documents]
-    if job and job["phase"] != "done":
-        journal = journal_id(job)
+    journaling = job and job["phase"] != "done"
+    before = []
+    if journaling:
         before = _load_documents(client, uids)
+    elif plan.uses_requested_names:
+        before = _load_documents(client, uids, fields=requested_history.FIELDS)
+    if journaling:
+        journal = journal_id(job)
         pipe = raw.pipeline(transaction=True)
         pipe.srem(CONTROL + "deleted:" + journal, *uids)
         revision = snapshot["revision"]
@@ -459,6 +503,7 @@ def _ingest_batch(raw, generation, snapshot, batch, rule_drift, journal_live_rul
             entries.append(json.dumps(entry))
         pipe.rpush(CONTROL + "journal:" + journal, *entries)
         pipe.execute()
+    if before:
         previous = [image["_contributions"] for image in before]
     else:
         pipe = client.pipeline(transaction=False)
@@ -466,6 +511,16 @@ def _ingest_batch(raw, generation, snapshot, batch, rule_drift, journal_live_rul
             pipe.get(f"contributions:{uid}")
         previous = [json.loads(value or "{}") for value in pipe.execute()]
 
+    if plan.uses_requested_names:
+        for i, ((source, document, _), image) in enumerate(zip(batch, before)):
+            merge_history(document, image)
+            if len(document["_requested_history"]) > 1:
+                tags, contributions = plan.evaluate(document, force=True, source=source)
+                document["tag"] = tags
+                document["scan_port"] = build_scan_port(
+                    source, document, plan, contributions=contributions
+                )
+                batch[i] = source, document, contributions
     index_for(client).add_documents_batch(documents)
     profile_id = _store_coverage_profile(raw, snapshot, rule_drift)
     pipe = client.pipeline()
@@ -511,6 +566,14 @@ def remove_document(client, uid, before):  # pylint: disable=too-many-locals
         for ip in sorted(ips):
             pipe.zrem(ptr_history_key(ip), *(f"{uid}|{name}" for name in sorted(ptrs)))
         pipe.delete(f"ptr_seen:{uid}")
+    groups = set(current.get("_requested_history", {})) | set(
+        before.get("_requested_history", {})
+    )
+    if groups:
+        pipe.zrem(
+            requested_history.TIMELINE, f"{uid}|", *(f"{uid}|{key}" for key in groups)
+        )
+        pipe.delete(f"requested_history:{uid}")
     for item in (current, before):
         for field in FIELDS:
             for value in item.get(field, []):
@@ -1007,7 +1070,14 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
             if can_compare
             else load_document(base, uid)
         )
-        force = reparse or rule_drift
+        force = (
+            reparse
+            or rule_drift
+            or (
+                self.plan.uses_requested_names
+                and len(document.get("_requested_history", {})) > 1
+            )
+        )
         previous_port = None if reparse else read_scan_ports(base, [uid]).get(uid)
         needs_source = reparse or self.plan.needs_nse_source(previous, force)
         self.job["phase"] = "reparsing" if needs_source else "retagging"
@@ -1020,7 +1090,7 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
         if reparse:
             parsed = parsed_source(source, self.job["snapshot"])
             # Meilisearch does not contain accumulated historical timestamps.
-            merge_history(parsed, document)
+            merge_history(parsed, document, self.job["snapshot"]["parser"])
             if can_compare and unchanged_capture_fields(document, parsed):
                 before = document
             document = parsed
@@ -1176,7 +1246,18 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
             snapshot = plan.snapshot
             document = parsed_source(entry["source"], snapshot)
             before = entry["before"]
-            merge_history(document, before)
+            # A legacy before-image can lack dates recovered during the rebuild.
+            # Read only the staging copy. An inherited key may include later live writes.
+            staged = self.raw.get(
+                generation_prefix(self.job["id"])
+                + f"requested_history:{document['uid']}"
+            )
+            merge_history(
+                document,
+                before,
+                snapshot["parser"],
+                staged_groups=json.loads(staged) if staged else None,
+            )
             tags, contributions = plan.evaluate(
                 document, force=True, source=entry["source"]
             )

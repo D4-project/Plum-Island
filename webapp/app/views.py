@@ -100,6 +100,8 @@ from .utils.scanner_reports import display_scripts, report_engine
 from .utils.ptr_index import read_latest_ptrs, read_ptr_history
 from .utils.detection_stats import OVERVIEW_FILE, read_snapshot
 from .utils.scan_stats import PERIODS, activity_series, ingestion_series
+from .utils import requested_history
+from .utils.requested_search import RequestedMatches
 from .utils.search_debug import profile_search_page
 from .utils.search_limit import LimitedIPSearch, split_result_limit
 from .utils.search_query import (
@@ -962,7 +964,9 @@ class KVSearchView(BaseView):
         return search_timestamps(indexer, results_ip)
 
     @staticmethod
-    def _build_requested_hostname_array(indexer, results_ip):
+    def _build_requested_hostname_array(
+        indexer, results_ip, bounds=None, *, overlap=False
+    ):
         """
         Build UID -> requested hostnames metadata for a search result map.
         """
@@ -970,7 +974,15 @@ class KVSearchView(BaseView):
         for uid_list in (results_ip or {}).values():
             uids.extend(uid_list or [])
 
-        return indexer.get_requested_hostnames_for_uids(uids)
+        names = indexer.get_requested_hostnames_for_uids(uids)
+        if bounds:
+            for uid, history in requested_history.read_histories(
+                indexer.r, uids
+            ).items():
+                names[uid] = requested_history.names_in_window(
+                    history, *bounds, overlap=overlap
+                )
+        return names
 
     @classmethod
     def _sort_tag_namespaces(cls, namespaces):
@@ -1514,6 +1526,9 @@ class KVSearchView(BaseView):
                             "first_seen": ip_timestamps.get(uid, {}).get("first_seen"),
                             "last_seen": ip_timestamps.get(uid, {}).get("last_seen"),
                             "document": document,
+                            "requested_hostnames": results.get(
+                                "requested_hostnames", {}
+                            ).get(uid, []),
                         }
                         if warning:
                             export_entry["warning"] = warning
@@ -2081,6 +2096,13 @@ class KVSearchView(BaseView):
         timestamp_array = {}
 
         if status:
+            scoped = RequestedMatches.load(
+                indexer,
+                criteria_groups,
+                time_range["from_ts"],
+                time_range["to_ts"],
+                overlap=True,
+            )
             if cap is None:
                 time_uids = indexer.get_uids_by_time_range(
                     time_range["from_ts"], time_range["to_ts"]
@@ -2095,10 +2117,19 @@ class KVSearchView(BaseView):
                     criteria_groups,
                     (time_range["from_ts"], time_range["to_ts"]),
                     overlap=True,
-                ).select(cap)
-            timestamp_array = self._build_timestamp_array(indexer, results_ip)
-            requested_hostname_array = self._build_requested_hostname_array(
-                indexer, results_ip
+                    excluded=scoped.shared,
+                ).select(cap, additional_ips=scoped.rows)
+            results_ip = scoped.apply(results_ip)
+            timestamp_array = scoped.timestamps(
+                self._build_timestamp_array(indexer, results_ip)
+            )
+            requested_hostname_array = scoped.hostnames(
+                self._build_requested_hostname_array(
+                    indexer,
+                    results_ip,
+                    (time_range["from_ts"], time_range["to_ts"]),
+                    overlap=True,
+                )
             )
 
             sorted_ips = sorted(
@@ -2108,7 +2139,15 @@ class KVSearchView(BaseView):
                     ip,
                 ),
             )
+            sorted_ips = sorted_ips[:cap]
             results_ip = {ip: results_ip[ip] for ip in sorted_ips}
+            if scoped.shared and cap is not None:
+                kept = {uid for uids in results_ip.values() for uid in uids}
+                requested_hostname_array = {
+                    uid: names
+                    for uid, names in requested_hostname_array.items()
+                    if uid in kept
+                }
             timestamp_array = {ip: timestamp_array[ip] for ip in sorted_ips}
         else:
             requested_hostname_array = {}
@@ -2218,6 +2257,9 @@ class KVSearchView(BaseView):
                 1,
                 int((current_to - current_from) / self.SEARCH_WINDOW_SECONDS) + 1,
             )
+            scoped = RequestedMatches.load(
+                indexer, criteria_groups, current_from, current_to
+            )
             if cap is None:
                 window_uids = indexer.get_uids_by_last_seen_range(
                     current_from, current_to
@@ -2241,12 +2283,16 @@ class KVSearchView(BaseView):
                     criteria_groups,
                     (current_from, current_to),
                     diagnostics=_diagnostics,
-                ).select(probe_limit, seen_ips)
+                    excluded=scoped.shared,
+                ).select(probe_limit, seen_ips, additional_ips=scoped.rows)
+            day_ip_map = scoped.apply(day_ip_map)
             if _diagnostics:
                 _diagnostics.window.update(from_ts=current_from, to_ts=current_to)
                 _diagnostics.checkpoint("uid_to_ip")
                 _diagnostics.counts["candidate_ips"] = len(day_ip_map)
-            day_timestamps = self._build_timestamp_array(indexer, day_ip_map)
+            day_timestamps = scoped.timestamps(
+                self._build_timestamp_array(indexer, day_ip_map)
+            )
             if _diagnostics:
                 _diagnostics.checkpoint("ip_history_timestamps")
             sorted_ips = sorted(
@@ -2289,8 +2335,10 @@ class KVSearchView(BaseView):
             has_more = False
             next_cursor = None
         if results_ip:
-            requested_hostname_array = self._build_requested_hostname_array(
-                indexer, results_ip
+            requested_hostname_array = scoped.hostnames(
+                self._build_requested_hostname_array(
+                    indexer, results_ip, (current_from, current_to)
+                )
             )
         if _diagnostics:
             _diagnostics.checkpoint("requested_hostnames")
@@ -2433,7 +2481,7 @@ class KVSearchView(BaseView):
         )
 
     @staticmethod
-    def _matching_ports_by_ip(indexer, criteria, ip_uids, eligible_uids):
+    def _matching_ports_by_ip(indexer, criteria, ip_uids, eligible_uids, proofs=None):
         """Label results using only port evidence from matching indexed observations."""
         plan = build_plan(criteria, scoped_membership=True, factor=False)
         terms = tuple(dict.fromkeys(plan_terms(plan)))
@@ -2453,6 +2501,15 @@ class KVSearchView(BaseView):
                         indexer, terms, candidates[offset : offset + BATCH_SIZE]
                     )
                 )
+                if proofs:
+                    for uid, ip_address, _ in batch:
+                        for proof in proofs.get(uid, ()):
+                            ports.update(
+                                proven_indexed_ports(
+                                    indexer.r, plan, [(uid, ip_address, proof)], direct
+                                ).get(uid, ())
+                            )
+                    batch = [entry for entry in batch if entry[0] not in proofs]
                 for numbers in proven_indexed_ports(
                     indexer.r, plan, batch, direct
                 ).values():
@@ -2541,6 +2598,11 @@ class KVSearchView(BaseView):
         for uid in eligible_list:
             hostname_pipeline.smembers(f"fqdn_requesteds:{uid}")
         hostnames_by_uid = dict(zip(eligible_list, hostname_pipeline.execute()))
+        histories = requested_history.read_histories(indexer.r, eligible_list)
+        for uid, history in histories.items():
+            hostnames_by_uid[uid] = requested_history.names_in_window(
+                history, time_range["from_ts"], time_range["to_ts"], overlap=True
+            )
         tags_by_ip = {}
         requested_hostnames_by_ip = {}
         timestamps_by_ip = {}
@@ -2591,8 +2653,40 @@ class KVSearchView(BaseView):
                     if indexer.normalize_timestamp(documents[uid].get("last_seen"))
                     <= time_range["to_ts"]
                 }
+                scoped = RequestedMatches.load(
+                    indexer,
+                    criteria,
+                    time_range["from_ts"],
+                    time_range["to_ts"],
+                    candidates=eligible_uids,
+                    keep_proofs=True,
+                )
+                if scoped.shared:
+                    matched = self._get_matching_uids(
+                        indexer, criteria, scoped_uids=labels
+                    )
+                    rows = scoped.apply(
+                        {ip: set(uids) & matched for ip, uids in ip_uids.items()}
+                    )
+                    labels = {uid for uids in rows.values() for uid in uids}
+                    times = scoped.timestamps(
+                        self._build_timestamp_array(indexer, rows)
+                    )
+                    names = scoped.hostnames(dict(hostnames_by_uid))
+                    for ip in ips:
+                        bounds = times.get(ip, {})
+                        timestamps_by_ip[ip] = {
+                            key: bounds.get(key) for key in ("min_seen", "max_seen")
+                        }
+                        requested_hostnames_by_ip[ip] = sorted(
+                            {
+                                name
+                                for uid in rows.get(ip, ())
+                                for name in names.get(uid, ())
+                            }
+                        )
                 response["matching_ports_by_ip"] = self._matching_ports_by_ip(
-                    indexer, criteria, ip_uids, labels
+                    indexer, criteria, ip_uids, labels, scoped.proofs
                 )
         return jsonify(response)
 
@@ -2655,6 +2749,18 @@ class KVSearchView(BaseView):
         matching = self._get_matching_uids(
             indexer, criteria_groups, scoped_uids=eligible
         )
+        scoped = RequestedMatches.load(
+            indexer,
+            criteria_groups,
+            time_range["from_ts"],
+            time_range["to_ts"],
+            overlap=True,
+            candidates=eligible,
+        )
+        matching = set(matching) - scoped.shared
+        for rows in scoped.rows.values():
+            matching.update(rows)
+            timestamps_by_uid.update(rows)
         results = {}
         timestamps = {}
         uid_timestamps = {}
@@ -3299,6 +3405,16 @@ class IPDetailView(BaseView):
                 else not hostnames.get(uid)
             )
         ]
+        histories = requested_history.read_histories(indexer.r, uids)
+        selected = set(selected)
+        for uid, history in histories.items():
+            dates = requested_history.project(history, selected_hostname)
+            if dates:
+                selected.add(uid)
+                timestamps[uid] = dates
+            else:
+                selected.discard(uid)
+        selected = list(selected)
         selected.sort(key=lambda uid: (-(timestamps[uid].get("last_seen") or -1), uid))
         return timestamps, choices, selected
 
@@ -3343,15 +3459,21 @@ class IPDetailView(BaseView):
         pipe = indexer.r.pipeline(transaction=False)
         pipe.get(f"uid:{uid}")
         pipe.smembers(f"fqdn_requesteds:{uid}")
-        indexed_ip, names = pipe.execute()
-        if indexed_ip != ip or (hostname not in names if hostname else bool(names)):
+        pipe.get(f"requested_history:{uid}")
+        indexed_ip, names, stored = pipe.execute()
+        in_scope = hostname in names if hostname else not names
+        if stored:
+            in_scope = (
+                requested_history.project(json.loads(stored), hostname) is not None
+            )
+        if indexed_ip != ip or not in_scope:
             abort(404)
         document, _warning, warning = KVSearchView.load_meili_document(
             client.index("plum"), uid
         )
         if warning:
             return make_response("Unable to load observation details.", 404)
-        body = document.get("body") or {}
+        body = requested_history.scoped_body(document.get("body") or {}, hostname)
         ports = body.get("ports") or []
         if not ports:
             abort(404)
@@ -3454,7 +3576,9 @@ class IPDetailView(BaseView):
                 )
                 continue
 
-            body = document.get("body") or {}
+            body = requested_history.scoped_body(
+                document.get("body") or {}, selected_hostname
+            )
             user_hostnames = []
             for hostname_entry in body.get("hostnames") or []:
                 if not isinstance(hostname_entry, dict):
@@ -4877,6 +5001,7 @@ class ReportsView(ModelView):
         per_ip_requested_fqdns = collect_report_requested_fqdns(
             indexer,
             results.get("results") or {},
+            results.get("requested_hostnames"),
         )
         meili_index = client.index("plum")
         try:

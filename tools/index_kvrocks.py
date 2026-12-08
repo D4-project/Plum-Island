@@ -241,8 +241,9 @@ def json_import(json_file, seen_snapshot=None, tag_rules=None):
         parsed_doc = parse_json(doc, PARSER_CONF, tag_rules=tag_rules)
         if parsed_doc is None:
             return None
-        apply_seen_snapshot(parsed_doc, seen_snapshot)
-        return prepare_kvrocks_document(doc, parsed_doc, tag_rules=tag_rules)
+        document = prepare_kvrocks_document(doc, parsed_doc, tag_rules=tag_rules)
+        apply_seen_snapshot(document, seen_snapshot)
+        return document
 
 
 def parse_meili_document(doc, seen_snapshot=None, tag_rules=None):
@@ -252,8 +253,9 @@ def parse_meili_document(doc, seen_snapshot=None, tag_rules=None):
     parsed_doc = parse_json(dict(doc), PARSER_CONF, tag_rules=tag_rules)
     if parsed_doc is None:
         return None
-    apply_seen_snapshot(parsed_doc, seen_snapshot)
-    return prepare_kvrocks_document(doc, parsed_doc, tag_rules=tag_rules)
+    document = prepare_kvrocks_document(doc, parsed_doc, tag_rules=tag_rules)
+    apply_seen_snapshot(document, seen_snapshot)
+    return document
 
 
 def init_parse_worker(parser_conf, seen_snapshot, tag_rules):
@@ -316,7 +318,14 @@ def apply_seen_snapshot(parsed_doc, seen_snapshot):
     if uid not in seen_snapshot:
         return
 
-    snapshot_first_seen, snapshot_last_seen = seen_snapshot[uid]
+    bounds = seen_snapshot[uid]
+    snapshot_first_seen, snapshot_last_seen = bounds[:2]
+    if len(bounds) > 2:
+        from requested_history import merge
+
+        parsed_doc["_requested_history"] = merge(
+            bounds[2], KVrocksIndexer.requested_groups(parsed_doc)
+        )
     doc_first_seen, doc_last_seen = KVrocksIndexer.normalize_seen_range(
         parsed_doc.get("first_seen"), parsed_doc.get("last_seen")
     )
@@ -480,6 +489,7 @@ def rebuild_kvrocks(indexer, include_tags=False):
         "all_uids",
         "first_seen_index",
         "last_seen_index",
+        "requested_group_last_seen",
     )
     if include_tags:
         deleted += indexer.r.delete(indexer.TAG_CATALOGUE_KEY)

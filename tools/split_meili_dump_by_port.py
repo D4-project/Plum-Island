@@ -18,6 +18,7 @@ import redis
 from nmap2json.smarthash import port_smart_hash
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webapp/app/utils"))
+from index_generations import GenerationClient
 from scanner_reports import normalize_masscan_port
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -279,7 +280,9 @@ def build_kvrocks_client(args):
     config = load_config(args.config)
     host = args.kvrocks_host or config.get("IN_KVROCKS_HOST") or "localhost"
     port = args.kvrocks_port or int(config.get("IN_KVROCKS_PORT") or 6666)
-    return redis.Redis(host=host, port=port, decode_responses=True, db=0)
+    return GenerationClient(
+        redis.Redis(host=host, port=port, decode_responses=True, db=0)
+    )
 
 
 def get_original_seen_times(kvrocks_client, source_doc):
@@ -294,7 +297,9 @@ def get_original_seen_times(kvrocks_client, source_doc):
         return {}
 
     data = kvrocks_client.hgetall(f"doc:{source_id}") or {}
+    history = kvrocks_client.get(f"requested_history:{source_id}")
     return {
+        **({"requested_history": json.loads(history)} if history else {}),
         "source_id": source_id,
         "first_seen": data.get("first_seen"),
         "last_seen": data.get("last_seen"),

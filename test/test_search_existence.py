@@ -29,7 +29,7 @@ class SearchExistenceTest(unittest.TestCase):
         """One match on a nonterminal Redis cursor ends the lookup."""
         self.client.sscan.return_value = (91, ["old", "recent"])
         metadata, matching = Mock(), Mock()
-        metadata.execute.return_value = ["192.0.2.1", 9, "192.0.2.2", 11]
+        metadata.execute.return_value = ["192.0.2.1", 9, None, "192.0.2.2", 11, None]
         matching.execute.return_value = [True, False]
         self.client.pipeline.side_effect = [metadata, matching]
         self.assertTrue(self.probe("tag:vendor:nginx AND NOT tag:vendor:apache"))
@@ -43,10 +43,13 @@ class SearchExistenceTest(unittest.TestCase):
         metadata.execute.return_value = [
             "192.0.2.1",
             11,
+            None,
             "192.0.2.2",
             12,
+            None,
             "192.0.2.3",
             13,
+            None,
         ]
         matching.execute.return_value = [True, False, True, True, True, False]
         self.client.pipeline.side_effect = [metadata, matching]
@@ -74,13 +77,16 @@ class SearchExistenceTest(unittest.TestCase):
 
     def test_modifier_only_search_uses_small_timestamp_pages(self):
         """Missing or stale records cannot satisfy a partial header predicate."""
-        self.client.zrangebyscore.side_effect = [[("missing", 10), ("present", 20)], []]
+        self.client.zrevrangebyscore.side_effect = [
+            [("present", 20), ("missing", 10)],
+            [],
+        ]
         metadata, matching = Mock(), Mock()
-        metadata.execute.return_value = [None, 10, "192.0.2.2", 20]
+        metadata.execute.return_value = ["192.0.2.2", 20, None, None, 10, None]
         matching.execute.return_value = [{"location:nginx", "server:apache"}]
         self.client.pipeline.side_effect = [metadata, matching]
         self.assertFalse(self.probe("http_headval:server.lk:nginx"))
-        self.assertEqual(self.client.zrangebyscore.call_count, 2)
+        self.assertEqual(self.client.zrevrangebyscore.call_count, 2)
         self.client.sscan.assert_not_called()
 
     def test_filtered_scan_reads_frozen_window_newest_first_and_resumes(self):
@@ -93,10 +99,13 @@ class SearchExistenceTest(unittest.TestCase):
         metadata.execute.return_value = [
             "192.0.2.1",
             20,
+            None,
             "192.0.2.2",
             15,
+            None,
             "192.0.2.3",
             15,
+            None,
         ]
         matching.execute.return_value = [True, True, True]
         self.client.pipeline.side_effect = [metadata, matching]
@@ -112,6 +121,6 @@ class SearchExistenceTest(unittest.TestCase):
             "last_seen_index", 20, 10, start=0, num=64, withscores=True
         )
         self.client.zrevrangebyscore.assert_any_call(
-            "last_seen_index", 15, 10, start=2, num=64, withscores=True
+            "requested_group_last_seen", 20, 10, start=0, num=64, withscores=True
         )
         self.client.sscan.assert_not_called()

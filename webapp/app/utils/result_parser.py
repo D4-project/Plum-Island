@@ -331,6 +331,11 @@ def prepare_kvrocks_document(raw_doc, parsed_doc, tag_rules=None):
     secondary Kvrocks document.
     """
     indexed_doc = dict(parsed_doc or {})
+    body = (raw_doc or {}).get("body") or {}
+    observed = body.get("endtime")
+    indexed_doc["_requested_at"] = (
+        body.get("starttime") if observed in (None, "") else observed
+    )
     names = ptr_names(raw_doc or {})
     if names:
         body = raw_doc["body"]

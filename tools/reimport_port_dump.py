@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import index_kvrocks
+from requested_history import merge, validated
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT_DIR = BASE_DIR / "meili_dump_port"
@@ -318,6 +319,7 @@ def load_time_snapshot(input_dir, allow_history_loss=False):
             with open(time_file, "r", encoding="utf-8") as time_handle:
                 data = json.load(time_handle)
             first_seen, last_seen = complete_seen_range(data)
+            history = validated(data.get("requested_history", {}))
         except (OSError, TypeError, ValueError, OverflowError):
             invalid += 1
             if len(examples) < 3:
@@ -325,7 +327,9 @@ def load_time_snapshot(input_dir, allow_history_loss=False):
             continue
 
         previous = snapshot.get(uid, (first_seen, last_seen))
-        snapshot[uid] = (min(previous[0], first_seen), max(previous[1], last_seen))
+        bounds = min(previous[0], first_seen), max(previous[1], last_seen)
+        combined = merge(previous[2] if len(previous) > 2 else {}, history)
+        snapshot[uid] = (*bounds, combined) if combined else bounds
 
     print(
         "Loaded .time companions: "
@@ -764,6 +768,7 @@ def rebuild_kvrocks_from_dump(
         seen_snapshot = load_time_snapshot(input_dir)
 
     index_kvrocks.rebuild_kvrocks(indexer, include_tags=True)
+    index_kvrocks.delete_keys_by_pattern(indexer.r, "requested_history:*")
     deleted_doc_keys = index_kvrocks.delete_keys_by_pattern(indexer.r, "doc:*")
     if deleted_doc_keys:
         print(f"Deleted {deleted_doc_keys} keys matching doc:*", flush=True)

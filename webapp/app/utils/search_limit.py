@@ -63,11 +63,12 @@ class LimitedIPSearch:  # pylint: disable=too-few-public-methods
     """Select the first IP rows from a timestamp window using the existing planner."""
 
     def __init__(  # pylint: disable=too-many-arguments
-        self, indexer, criteria, bounds, *, overlap=False, diagnostics=None
+        self, indexer, criteria, bounds, *, overlap=False, diagnostics=None, excluded=()
     ):
         self.indexer = indexer
         self.start, self.end = bounds
         self.overlap = overlap
+        self.excluded = excluded
         # These legacy export predicates depend on the planner's original root scope.
         legacy = overlap and any(
             field.lstrip("!").split(".")[0] == "http_headval"
@@ -90,6 +91,8 @@ class LimitedIPSearch:  # pylint: disable=too-few-public-methods
 
     def _matching_ips(self, uids):
         """Use the same field matching and UID-to-IP mapping as unrestricted search."""
+        if self.excluded:
+            uids = set(uids).difference(self.excluded)
         if not uids:
             return {}
         if self.unscoped is None:
@@ -134,7 +137,23 @@ class LimitedIPSearch:  # pylint: disable=too-few-public-methods
                     rows[ip].update(matches)
         return {ip: sorted(matches) for ip, matches in rows.items()}
 
-    def select(self, count, seen=()):
+    def select(self, count, seen=(), *, additional_ips=()):
+        found = self._select(count, seen)
+        if not additional_ips:
+            return found
+        ranked = sorted(
+            (ip for ip in additional_ips if ip not in seen),
+            key=lambda ip: (
+                -max(row["last_seen"] for row in additional_ips[ip].values()),
+                ip,
+            ),
+        )[:count]
+        missing = {ip: [] for ip in ranked if ip not in found}
+        if missing:
+            found.update(self._selected_history(missing))
+        return found
+
+    def _select(self, count, seen):
         """Stop after the requested rows, finishing timestamp ties in normal IP order."""
         if count <= 0:
             return {}

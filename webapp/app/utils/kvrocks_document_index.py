@@ -1,14 +1,17 @@
 """Maintain capture metadata and its forward and reverse Kvrocks indexes."""
 
+import json
 from datetime import datetime, timezone
 
 from netaddr import IPNetwork
 
 try:
+    from . import requested_history
     from .mutils import normalized_field_values
     from .ptr_index import merge_ptr_history, queue_ptr_history
     from .timeutils import utcnow_iso
 except ImportError:
+    import requested_history
     from mutils import normalized_field_values
     from ptr_index import merge_ptr_history, queue_ptr_history
     from timeutils import utcnow_iso
@@ -169,6 +172,16 @@ class KvrocksDocumentIndex:
             history, dict.fromkeys(names, -1 if seen is None else seen)
         )
 
+    @classmethod
+    def requested_groups(cls, document):
+        if "_requested_at" in document:
+            first = last = document["_requested_at"]
+        else:
+            first, last = document.get("first_seen"), document.get("last_seen")
+        return requested_history.observation(
+            document, cls.normalize_seen_range(first, last)
+        )
+
     def _queue_tag_catalogue(self, pipe, docs):
         """Register distinct batch tags once, after their reverse-index writes."""
         values = {tag.lower() for doc in docs for tag in doc.get("tag", []) if tag}
@@ -182,8 +195,13 @@ class KvrocksDocumentIndex:
             uid = document["uid"]
             if history := self.document_ptr_history(document):
                 document = dict(document, _ptr_seen=history)
+            groups = self.requested_groups(document)
+            document = dict(document, _requested_history=groups)
             if uid in by_uid:
                 previous = by_uid[uid]
+                document["_requested_history"] = requested_history.merge(
+                    previous["_requested_history"], groups
+                )
                 first, last = self.merged_seen_range(previous, document)
                 document = dict(document, first_seen=first, last_seen=last)
                 if previous.get("_ptr_seen"):
@@ -203,6 +221,8 @@ class KvrocksDocumentIndex:
         pipe = self.r.pipeline(transaction=False)
         for document in batch:
             uid = document["uid"]
+            pipe.get(f"uid:{uid}")
+            pipe.get(f"requested_history:{uid}")
             for field in fields:
                 pipe.smembers(f"{field}s:{uid}")
             if document.get("_ptr_seen"):
@@ -232,12 +252,39 @@ class KvrocksDocumentIndex:
             pipe.sadd(f"net:{network}/{mask}", uid)
 
     @staticmethod
-    def _queue_document_fields(pipe, document, fields, existing_values):
+    def _queue_document_fields(pipe, document, fields, existing_values, existing):
         """Queue parsed field memberships and any history for this observation."""
         uid = document["uid"]
+        indexed_ip = next(existing_values)
+        stored = next(existing_values)
+        old_values = {field: next(existing_values) for field in fields}
+        history = json.loads(stored) if stored else {}
+        if not stored and indexed_ip and existing:
+            # The last name is known in a legacy index. Its global first_seen
+            # might belong to a different virtual host.
+            history = requested_history.observation(old_values, (None, None))
+        incoming = document["_requested_history"]
+        if document.get("_replace_requested_history"):
+            obsolete = history.keys() - incoming.keys()
+            if obsolete:
+                pipe.zrem(
+                    requested_history.TIMELINE, *(f"{uid}|{key}" for key in obsolete)
+                )
+            history = incoming
+        else:
+            history = requested_history.merge(history, incoming)
+        requested_values = requested_history.members(history)
+        requested_history.queue_history(
+            pipe,
+            uid,
+            history,
+            KvrocksDocumentIndex.merged_seen_range(existing, document),
+        )
         for field in fields:
-            previous = next(existing_values, None)
+            previous = old_values[field]
             values = document.get(field, [])
+            if field in requested_history.FIELDS and history:
+                values = requested_values[field]
             if field == "engine":
                 values = values or []
                 if isinstance(values, str):
@@ -269,7 +316,9 @@ class KvrocksDocumentIndex:
             pipe = self.r.pipeline(transaction=False)
             for document, existing in zip(batch, existing_docs):
                 self._queue_document_metadata(pipe, document, existing)
-                self._queue_document_fields(pipe, document, fields, existing_values)
+                self._queue_document_fields(
+                    pipe, document, fields, existing_values, existing
+                )
             if include_tags:
                 self._queue_tag_catalogue(pipe, batch)
             pipe.execute()

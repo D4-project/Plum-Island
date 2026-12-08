@@ -231,6 +231,25 @@ class ReimportHistoryTests(unittest.TestCase):
         other.with_suffix(".time").write_text('{"first_seen": 0, "last_seen": 300}')
         self.assertEqual(importer.load_time_snapshot(self.root), {"u": (0, 500)})
 
+    def test_companion_and_raw_capture_each_keep_their_own_names_and_dates(self):
+        """A newer raw capture may contain a name absent from its companion."""
+        a = '[["a.example.org"],["example.org"]]'
+        b = '[["b.example.org"],["example.org"]]'
+        self.companion.write_text(
+            json.dumps(
+                {"first_seen": 1, "last_seen": 500, "requested_history": {a: [10, 20]}}
+            )
+        )
+        doc = {
+            "uid": "u",
+            "fqdn_requested": ["b.example.org"],
+            "domain_requested": ["example.org"],
+            "_requested_at": 300,
+        }
+        rebuild.apply_seen_snapshot(doc, importer.load_time_snapshot(self.root))
+        self.assertEqual(doc["_requested_history"], {a: [10, 20], b: [300, 300]})
+        self.assertEqual((doc["first_seen"], doc["last_seen"]), (1, 500))
+
     def test_invalid_document_is_rejected_even_with_history_override(self):
         """Do not assign dates to an absent or unusable document identity."""
         backends = self.backend_mocks()

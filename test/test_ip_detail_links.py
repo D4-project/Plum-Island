@@ -137,7 +137,10 @@ class IpDetailLinksTest(unittest.TestCase):
         for node in view.body:
             if node.name == "detail":
                 node.decorator_list = []  # Auth is outside this isolated view test.
+        from app.utils import requested_history
+
         namespace = {
+            "requested_history": requested_history,
             "datetime": datetime,
             "timezone": timezone,
             "is_valid_ip": lambda ip: ip == "8.8.8.8",
