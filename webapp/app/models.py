@@ -1650,6 +1650,18 @@ class ScanProfiles(Model):
     def __repr__(self):
         return self.name
 
+    def scan_frequency_display(self):
+        """Show scan frequency in minutes below one day, otherwise in days."""
+        minutes = self.scan_cycle_minutes
+        if minutes is None:
+            return ""
+        days, remaining_minutes = divmod(minutes, 24 * 60)
+        if not days:
+            return f"{minutes}min"
+        if remaining_minutes:
+            return f"{days}d {remaining_minutes}min"
+        return f"{days}d"
+
     def cycle_summary_html(self):
         """
         Show up to two retained cycles for this profile.

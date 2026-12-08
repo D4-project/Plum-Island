@@ -278,6 +278,36 @@ def build_priority_field(label="Priority"):
     )
 
 
+class ScanFrequencyField(StringField):
+    """Edit a minute-backed scan interval as minutes or whole days."""
+
+    def process_data(self, value):
+        """Show exact day multiples compactly; keep other values in minutes."""
+        if value is None:
+            self.data = None
+            return
+        minutes = int(value)
+        self.data = (
+            f"{minutes // 1440}d"
+            if minutes >= 1440 and minutes % 1440 == 0
+            else str(minutes)
+        )
+
+    def process_formdata(self, valuelist):
+        """Convert submitted values to minutes before FAB writes the model."""
+        raw = valuelist[0].strip() if valuelist else ""
+        self.data = raw
+        value = raw.lower()
+        days = value.endswith("d")
+        number = value[:-1] if days else value
+        if not number.isascii() or not number.isdecimal() or int(number) <= 0:
+            raise ValueError("Enter positive minutes (90) or days (15d).")
+        minutes = int(number) * (1440 if days else 1)
+        if minutes > 2**63 - 1:
+            raise ValueError("Scan frequency is too large.")
+        self.data = minutes
+
+
 def normalize_priority(item):
     """
     Apply the supported priority range server-side as a last safety net.
@@ -5214,7 +5244,7 @@ class ScanprofilesView(ModelView):
     list_columns = [
         "name",
         "scan_tool",
-        "scan_cycle_minutes",
+        "scan_frequency_display",
         "priority",
         "ports",
         "list_nses",
@@ -5247,7 +5277,7 @@ class ScanprofilesView(ModelView):
         "name",
         "scan_tool",
         "detect_protocol",
-        "scan_cycle_minutes",
+        "scan_frequency_display",
         "priority",
         "priority_retag_pending",
         "ports",
@@ -5258,6 +5288,12 @@ class ScanprofilesView(ModelView):
         "scan_enabled",
     ]
     add_form_extra_fields = {
+        "scan_cycle_minutes": ScanFrequencyField(
+            "Scan Frequency",
+            default=720,
+            description="Enter minutes (90) or days (15d). Stored in minutes.",
+            render_kw={"class": "form-control", "placeholder": "720 or 15d"},
+        ),
         "search_query": StringField(
             "Search query (draft)",
             description=(
@@ -5296,6 +5332,7 @@ class ScanprofilesView(ModelView):
         ),
     }
     edit_form_extra_fields = {
+        "scan_cycle_minutes": add_form_extra_fields["scan_cycle_minutes"],
         "search_query": add_form_extra_fields["search_query"],
         "scan_enabled": add_form_extra_fields["scan_enabled"],
         "scan_tool": add_form_extra_fields["scan_tool"],
@@ -5318,6 +5355,7 @@ class ScanprofilesView(ModelView):
     }
     label_columns = {
         "search_query": "Search query (draft)",
+        "scan_frequency_display": "Scan Frequency",
         "scan_enabled": "Scan enabled",
         "scan_tool": "Scan tool",
         "detect_protocol": "Detect protocol",
