@@ -116,6 +116,27 @@ class DetectionStatsTest(unittest.TestCase):
         self.assertEqual(counts.webmail, {(443, "2001:db8::1"): "Roundcube"})
         self.assertEqual(counts.web, {})
 
+    def test_roundcube_aliases_count_once_and_distinct_webmail_stays_ambiguous(self):
+        """A versioned skin identifies the same webmail as its base fingerprint."""
+        counts = stats.DetectionCounts({})
+        tags = [
+            "type:webmail",
+            "product:roundcube",
+            "product:roundcube-webmail",
+            "product:roundcube-webmail-1-4-0-elastic-skin",
+        ]
+        counts.observe((443, "192.0.2.1"), set(tags), {"roundcube": tags})
+        rainloop = ["type:webmail", "product:rainloop"]
+        counts.observe(
+            (8443, "192.0.2.1"),
+            set(tags + rainloop),
+            {"roundcube": tags, "rainloop": rainloop},
+        )
+        rows = counts.snapshot(3_000_000, 0)["webmail"]["slices"]
+        self.assertEqual(
+            [(r["label"], r["count"]) for r in rows], [("Roundcube", 1), ("Other", 1)]
+        )
+
     def test_existing_tls_snapshot_shows_current_labels(self):
         counts = stats.DetectionCounts({})
         counts.observe((443, "192.0.2.1"), {"proto:tls"}, {})

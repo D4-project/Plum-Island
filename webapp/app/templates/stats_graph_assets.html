@@ -29,7 +29,13 @@
 </script>
 {% if stats_tab == "detections" %}
 <style nonce="{{ baselib.get_nonce() }}">
-  .detection-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 1rem; }
+  .detection-charts {
+    display: grid;
+    --chart-gap: 20px;
+    --min-card-width: max(30em, calc((100% - var(--chart-gap)) / 2));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--min-card-width)), 1fr));
+    gap: var(--chart-gap);
+  }
   .detection-chart-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: 12px; }
   .detection-chart-heading h4 { margin: 0; }
   .detection-distribution { display: flex; flex-wrap: wrap; align-items: center; gap: 1.25rem; }

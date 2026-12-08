@@ -8,6 +8,7 @@ from itertools import chain, islice
 import json
 import math
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import time
 
@@ -161,6 +162,8 @@ def _webmail_candidate_tags(rules):
 
 def _webmail_label(product):
     """Merge fingerprint variants belonging to the same webmail family."""
+    if re.fullmatch(r"roundcube-webmail(?:-[0-9].*)?", product):
+        return "Roundcube"
     if product.startswith("horde-") and "webmail" in product:
         return "Horde"
     return WEBMAIL_LABELS.get(product, product)
