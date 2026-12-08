@@ -62,9 +62,10 @@ checkpoint and retry path as other transient transport failures.
 
 Per-request HTTP traces are off by default. Open **Logging** in **Security →
 Plum Settings**. Set **Log level** to **DEBUG**, enable **Log Meilisearch HTTP requests**,
-and restart Plum-Agent. The next worker inherits those settings. Backend warnings
-and retry status remain visible
-with HTTP traces off. For deployment configuration, `PLUM_INDEX_HTTP_DEBUG=1`
+and restart Plum-Island. The next worker inherits those settings. The switch
+controls urllib3 traces in both Island and the worker; it includes other HTTP
+connections, not only Meilisearch. Backend warnings and retry status remain
+visible with HTTP traces off. For deployment configuration, `PLUM_INDEX_HTTP_DEBUG=1`
 or `0` overrides the `config.py` value, and a saved Plum Settings override
 takes precedence over both.
 

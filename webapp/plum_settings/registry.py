@@ -533,8 +533,8 @@ SECTIONS = (
                 "TAG_RECONCILIATION_HTTP_DEBUG",
                 "Log Meilisearch HTTP requests",
                 False,
-                "Log requests and connections made by the indexing worker. "
-                "Requires Log level DEBUG.",
+                "Log urllib3 connections and requests in Island and the indexing "
+                "worker, including Meilisearch. Requires Log level DEBUG.",
             ),
             Setting(
                 "LOG_ENABLED",

@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(BASE_DIR, "webapp"))
 
 from app.logging_config import (  # pylint: disable=wrong-import-position
     DateFileHandler,
+    configure_http_logging,
     configure_logging,
 )
 
@@ -80,6 +81,18 @@ class ApplicationLoggingTest(TestCase):
                 "debug from urllib3.connectionpool",
             ],
         )
+
+    def test_http_traces_require_explicit_opt_in_in_web_process(self):
+        """DEBUG application logs keep urllib3 quiet while preserving warnings."""
+        root = logging.getLogger()
+        http = logging.getLogger("urllib3.connectionpool")
+        self.addCleanup(http.setLevel, http.level)
+        root.setLevel(logging.DEBUG)
+        configure_http_logging({"TAG_RECONCILIATION_HTTP_DEBUG": False})
+        self.assertFalse(http.isEnabledFor(logging.DEBUG))
+        self.assertTrue(http.isEnabledFor(logging.WARNING))
+        configure_http_logging({"TAG_RECONCILIATION_HTTP_DEBUG": True})
+        self.assertTrue(http.isEnabledFor(logging.DEBUG))
 
     def test_missing_or_invalid_level_falls_back_to_warning(self):
         """Missing names and non-level module attributes must neither crash nor debug."""

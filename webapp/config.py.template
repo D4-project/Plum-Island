@@ -208,7 +208,7 @@ NETWORK_REFRESH_BATCH_SIZE = 32
 # Root logging level, including console output: DEBUG, INFO, WARNING, ERROR, CRITICAL.
 # Missing or invalid values fall back to WARNING; applies even without file logging.
 LOG_LEVEL = "WARNING"
-# Log Meilisearch HTTP requests from the indexing worker when LOG_LEVEL is DEBUG.
+# Log urllib3 HTTP requests in Island and its worker when LOG_LEVEL is DEBUG.
 TAG_RECONCILIATION_HTTP_DEBUG = False
 # Optional persistent application logging. Files use <prefix>-YYMMDD.log.
 LOG_ENABLED = False

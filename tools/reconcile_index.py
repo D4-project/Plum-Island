@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scheduler child for resumable index reconciliation; not a second scheduler."""
 
-import logging
+import importlib
 import os
 from pathlib import Path
 import signal
@@ -9,11 +9,8 @@ import sys
 
 
 def configure_http_logging(config):
-    """Enable per-request transport traces only on explicit worker opt-in."""
-    level = logging.getLogger().getEffectiveLevel()
-    if not config.get("TAG_RECONCILIATION_HTTP_DEBUG", False):
-        level = max(level, logging.WARNING)
-    logging.getLogger("urllib3.connectionpool").setLevel(level)
+    """Apply the same HTTP logging policy as the Plum web process."""
+    importlib.import_module("app.logging_config").configure_http_logging(config)
 
 
 def install_stop_handlers(worker):

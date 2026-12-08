@@ -112,6 +112,14 @@ def _get_positive_int(config, name, default):
     return value if value > 0 else default
 
 
+def configure_http_logging(config):
+    """Keep urllib3 request traces off unless HTTP diagnostics are enabled."""
+    level = logging.getLogger().getEffectiveLevel()
+    if not config.get("TAG_RECONCILIATION_HTTP_DEBUG", False):
+        level = max(level, logging.WARNING)
+    logging.getLogger("urllib3.connectionpool").setLevel(level)
+
+
 def configure_logging(config):
     """Configure root logging from application config values."""
     level_name = str(config.get("LOG_LEVEL", DEFAULT_LOG_LEVEL)).strip().upper()

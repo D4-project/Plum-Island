@@ -11,7 +11,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from plum_settings import apply_settings
 from .security import CustomSecurityManager  # Custom Security menu
-from .logging_config import configure_logging
+from .logging_config import configure_http_logging, configure_logging
 from .ui_theme import configure_ui_templates
 from .ui_assets import configure_icon_assets
 from .utils.index_generations import READER_SCOPE
@@ -53,6 +53,7 @@ app.add_url_rule(
 )
 logging.basicConfig(format="%(asctime)s:%(levelname)s:%(name)s:%(message)s")
 configure_logging(app.config)
+configure_http_logging(app.config)
 
 
 @event.listens_for(Engine, "connect")

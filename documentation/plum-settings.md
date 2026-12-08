@@ -91,8 +91,9 @@ with the default `./log`. An absolute path selects a custom directory.
 The page opens at the end of the newest file, loads
 up to 256 KiB per request, and offers **Older**, **Newer**, and **Latest** navigation.
 **Log Meilisearch HTTP requests** under **Logging** is disabled by
-default. Enable it with **Log level** set to **DEBUG** to trace requests from
-automatic indexing. See [Automatic indexing](automatic-indexing.md#meilisearch-connections-and-http-tracing).
+default. Enable it with **Log level** set to **DEBUG** to trace urllib3 requests
+from Island and automatic indexing, including Meilisearch. See
+[Automatic indexing](automatic-indexing.md#meilisearch-connections-and-http-tracing).
 Older `ONLINETLD`/`TLDS` flags are retired and remain ignored, as described in
 [Scanning](scanning.md); suffix extraction is offline, with `TLDADD` for additional
 private suffixes. Those removed flags are not reintroduced as controls.
