@@ -1,15 +1,17 @@
 <h3>Detections · Last 30 days</h3>
 {% if not detections %}
-<p>No snapshot yet. The nightly calculation starts at {{ refresh_time }} UTC.</p>
+<p>No snapshot yet.</p>
 {% else %}
-<p>{{ detections.start }} – {{ detections.end }} · Updated {{ detections.published }} · Scheduled daily at {{ refresh_time }} UTC.</p>
-<p>Each open TCP port counts once per IP address in each chart. The web chart uses the latest identified web server in the window.</p>
+<p><small class="text-muted">Updated {{ detections.published }}</small></p>
+<p>Each open TCP port counts once per IP address in each chart. Web and webmail use the latest identified product in the last 30 days.</p>
 {% if detections.missing_sources %}<p role="status">Incomplete indexed port data for {{ "{:,}".format(detections.missing_sources) }} observations. Coverage may be incomplete.</p>{% endif %}
 <div class="detection-charts">
 {% for key, title, note in [
   ('web', 'Web servers', 'Other includes unidentified HTTP servers, ambiguous detections and products outside the displayed ranking.'),
+  ('webmail', 'Webmail', 'Ports identified by webmail type or product tags. Other includes unidentified or ambiguous webmail and products outside the displayed ranking.'),
   ('tls', 'Post Quantum Cryptographic Security Protocols', 'Only SSL/TLS is audited here. PQC Ciphers ready counts ports tagged proto:pqc_ready at least once in the last 30 days. Non PQC Ciphers counts ports tagged proto:tls with no PQC detection in that window.')
 ] %}
+  {% if detections.get(key) %}
   {% set chart = detections[key] %}
   <section class="stats-chart-panel" aria-labelledby="detection-{{ key }}">
     <div class="detection-chart-heading">
@@ -42,6 +44,7 @@
     <p>No matching open ports observed in this window.</p>
     {% endif %}
   </section>
+  {% endif %}
 {% endfor %}
 </div>
 {% endif %}

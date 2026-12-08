@@ -32,6 +32,90 @@ class DetectionStatsTest(unittest.TestCase):
         )
         self.assertEqual(chart["total"], 78)
 
+    def test_webmail_prefilter_counts_identified_ports_once(self):
+        """Only tagged webmail UIDs enter the nightly chart; OWA aliases merge."""
+        now = 4_000_000
+        client = make_indexer(
+            {
+                "tag:type:webmail": {"new-unknown", "roundcube", "owa", "expired"},
+                "tag:product:mdaemon-webmail": {"mdaemon"},
+            }
+        ).r
+        client.sorted_sets["last_seen_index"] = {
+            "new-unknown": now,
+            "roundcube": now - 1,
+            "owa": now - 2,
+            "expired": now - stats.WINDOW - 1,
+            "mdaemon": now - 3,
+            "untagged": now,
+        }
+        for uid, port in (
+            ("new-unknown", 443), ("roundcube", 443), ("owa", 8443),
+            ("expired", 9443), ("untagged", 10443),
+            ("mdaemon", 11443),
+        ):
+            client.strings[f"uid:{uid}"] = "192.0.2.1"
+            client.strings[f"scan_port:{uid}"] = json.dumps(
+                {"protocol": "tcp", "open_tcp_port": port}
+            )
+        client.strings["contributions:roundcube"] = json.dumps(
+            {"roundcube": ["type:webmail", "product:roundcube"]}
+        )
+        client.strings["contributions:owa"] = json.dumps(
+            {"owa": ["type:webmail", "product:owa", "product:outlook"]}
+        )
+        client.strings["contributions:mdaemon"] = json.dumps(
+            {"mdaemon": ["proto:http", "product:mdaemon-webmail"]}
+        )
+        raw = Mock()
+        raw.get.side_effect = {
+            stats.ACTIVE: "current",
+            stats.CONTROL + "desired": json.dumps({"rules": {
+                "roundcube": {"tags": ["type:webmail", "product:roundcube"]},
+                "owa": {"tags": ["type:webmail", "product:owa", "product:outlook"]},
+                "mdaemon": {"tags": ["proto:http", "product:mdaemon-webmail"]},
+            }}),
+        }.get
+        with TemporaryDirectory() as work, patch.object(
+            stats, "GenerationClient", return_value=client
+        ), patch.object(stats, "_foreground_busy", return_value=False), patch.object(
+            stats, "_history_pages", return_value=iter(())
+        ), patch.object(stats.time, "time", return_value=now):
+            stats.refresh_snapshot(raw, Path(work), lambda: False)
+            chart = stats.read_snapshot(Path(work))["webmail"]
+        self.assertEqual(chart["total"], 3)
+        self.assertEqual(
+            {row["label"]: row["count"] for row in chart["slices"]},
+            {"MDaemon": 1, "OWA": 1, "Roundcube": 1, "Other": 0},
+        )
+        self.assertIn(("sscan", "tag:type:webmail", stats.BATCH), client.direct_reads)
+        self.assertIn(
+            ("sscan", "tag:product:mdaemon-webmail", stats.BATCH), client.direct_reads
+        )
+        self.assertFalse(any(
+            "uid:untagged" in command or "uid:expired" in command
+            for _, commands in client.batches for command in commands
+        ))
+
+    def test_historical_webmail_tags_without_contributions(self):
+        """The indexed type and product still classify an old TCP capture."""
+        client = make_indexer({
+            "tag:type:webmail": {"old"},
+            "tags:old": {"type:webmail", "product:roundcube"},
+        }).r
+        client.strings["uid:old"] = "2001:db8::1"
+        client.strings["scan_port:old"] = json.dumps({
+            "protocol": "tcp", "open_tcp_port": 443,
+        })
+        counts = stats.DetectionCounts({
+            "roundcube": {"tags": ["type:webmail", "product:roundcube"]}
+        })
+        self.assertEqual(
+            stats._add_page(counts, client, ["old"], webmail_only=True), 0
+        )
+        self.assertEqual(counts.webmail, {(443, "2001:db8::1"): "Roundcube"})
+        self.assertEqual(counts.web, {})
+
     def test_existing_tls_snapshot_shows_current_labels(self):
         counts = stats.DetectionCounts({})
         counts.observe((443, "192.0.2.1"), {"proto:tls"}, {})
@@ -333,7 +417,9 @@ class DetectionStatsTest(unittest.TestCase):
             raw.get.return_value = None
             with patch.object(
                 stats, "_foreground_busy", return_value=False
-            ), patch.object(stats, "_history_pages", return_value=iter([])):
+            ), patch.object(stats, "_history_pages", return_value=iter([])), patch.object(
+                stats, "_webmail_history", return_value=[]
+            ):
                 stats.refresh_snapshot(raw, directory, lambda: False)
             previous = stats.read_snapshot(directory)
             self.assertEqual(previous["tls"]["total"], 0)
@@ -370,6 +456,8 @@ class DetectionStatsTest(unittest.TestCase):
                     stats, "_foreground_busy", return_value=False
                 ), patch.object(
                     stats, "_history_pages", side_effect=empty_history
+                ), patch.object(
+                    stats, "_webmail_history", return_value=[]
                 ) as read_history:
                     with stats.statistics_refresh(directory, manual) as claimed:
                         self.assertTrue(claimed)

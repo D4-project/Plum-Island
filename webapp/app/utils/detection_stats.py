@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from ipaddress import ip_address
+from itertools import chain, islice
 import json
 import math
 from pathlib import Path
@@ -38,7 +39,22 @@ WEB_COLORS = (
 )
 NEUTRAL = "#98a4b0"
 CHART_TAGS = ("proto:http", "type:webserver", "proto:tls", "proto:pqc_ready")
+WEBMAIL_TAG = "type:webmail"
 WEB_TAGS = frozenset({"proto:http", "type:webserver"})
+WEBMAIL_LABELS = {
+    "owa": "OWA",
+    "outlook": "OWA",
+    "roundcube": "Roundcube",
+    "snappymail": "SnappyMail",
+    "rainloop": "RainLoop",
+    "squirrelmail": "SquirrelMail",
+    "kopano-webapp": "Kopano WebApp",
+    "kerio-connect-webmail": "Kerio Connect Webmail",
+    "grommunio-web": "grommunio Web",
+    "tine": "Tine",
+    "afterlogic-webmail-lite": "Afterlogic WebMail Lite",
+    "mdaemon-webmail": "MDaemon",
+}
 NON_PQC_LABEL = "Non PQC Ciphers"
 PQC_READY_LABEL = "PQC Ciphers ready"
 LEGACY_TLS_LABELS = {"TLS only": NON_PQC_LABEL, "PQC ready": PQC_READY_LABEL}
@@ -133,14 +149,34 @@ def _products(tags):
     return {tag[8:] for tag in tags if tag.startswith("product:")}
 
 
+def _webmail_candidate_tags(rules):
+    """Find indexed type and product tags that identify possible webmail."""
+    return sorted({WEBMAIL_TAG} | {
+        tag
+        for rule in rules.values()
+        for tag in rule["tags"]
+        if tag.startswith("product:") and "webmail" in tag.lower()
+    })
+
+
+def _webmail_label(product):
+    """Merge fingerprint variants belonging to the same webmail family."""
+    if product.startswith("horde-") and "webmail" in product:
+        return "Horde"
+    return WEBMAIL_LABELS.get(product, product)
+
+
 class DetectionCounts:
     """Consume newest first. A less informative scan can establish membership only."""
 
     def __init__(self, rules):
         self.web = {}
+        self.webmail = {}
         self.tls = {}
         self.web_products = {}
+        self.webmail_products = {}
         other_products = set()
+        non_webmail_products = set()
         for rule_id, rule in rules.items():
             tags = set(rule["tags"])
             products = _products(tags)
@@ -148,34 +184,64 @@ class DetectionCounts:
                 self.web_products[rule_id] = products
             elif any(tag.startswith("type:") for tag in tags):
                 other_products.update(products)
+            if "type:webmail" in tags or any(
+                "webmail" in name for name in products
+            ):
+                self.webmail_products[rule_id] = products
+            elif any(tag.startswith("type:") for tag in tags):
+                non_webmail_products.update(products)
         self.unambiguous = set().union(*self.web_products.values()) - other_products
+        self.webmail_unambiguous = (
+            set().union(*self.webmail_products.values()) - non_webmail_products
+        )
 
-    def _web_products_for_observation(self, tags, contributions):
-        """Associate products with the rule that emitted them on this one port."""
+    @staticmethod
+    def _products_for_observation(tags, contributions, type_tag, rule_products, unambiguous):
+        """Attribute product tags to rules that identified this port's type."""
         if not contributions:
-            return _products(tags) & self.unambiguous
+            return _products(tags) & unambiguous
         products = set()
         for rule_id, emitted in contributions.items():
             observed = _products(emitted)
-            if "type:webserver" in emitted:
+            if type_tag in emitted:
                 products.update(observed)
-            elif rule_id in self.web_products:
-                products.update(observed & self.web_products[rule_id])
+            elif rule_id in rule_products:
+                products.update(observed & rule_products[rule_id])
             elif not any(tag.startswith("type:") for tag in emitted):
-                products.update(observed & self.unambiguous)
+                products.update(observed & unambiguous)
         return products
 
-    def observe(self, endpoint, tags, contributions):
-        """Keep the newest web product and whether the endpoint ever had a PQC tag."""
+    def observe(self, endpoint, tags, contributions, charts=("web", "webmail", "tls")):
+        """Keep newest identified products and whether the port ever had PQC."""
         if (
-            not WEB_TAGS.isdisjoint(tags)
+            "web" in charts
+            and not WEB_TAGS.isdisjoint(tags)
             and self.web.setdefault(endpoint, None) is None
         ):
-            products = self._web_products_for_observation(tags, contributions)
+            products = self._products_for_observation(
+                tags, contributions, "type:webserver", self.web_products,
+                self.unambiguous,
+            )
             if products:
                 self.web[endpoint] = (
                     next(iter(products)) if len(products) == 1 else "Other"
                 )
+        if (
+            "webmail" in charts
+            and WEBMAIL_TAG in tags
+            and self.webmail.setdefault(endpoint, None) is None
+        ):
+            products = self._products_for_observation(
+                tags, contributions, "type:webmail", self.webmail_products,
+                self.webmail_unambiguous,
+            )
+            if products:
+                families = {_webmail_label(name) for name in products}
+                self.webmail[endpoint] = (
+                    next(iter(families)) if len(families) == 1 else "Other"
+                )
+        if "tls" not in charts:
+            return
         if "proto:pqc_ready" in tags:
             self.tls[endpoint] = True
         elif "proto:tls" in tags:
@@ -198,12 +264,27 @@ class DetectionCounts:
         )
         web_chart = _chart(web)
         _shorten_web_labels(web_chart)
+        webmail_counts = Counter(self.webmail.values())
+        webmail_products = sorted(
+            (name for name in webmail_counts if name not in (None, "Other")),
+            key=lambda name: (-webmail_counts[name], name),
+        )[: len(WEB_COLORS)]
+        webmail = [
+            (name, webmail_counts[name], color)
+            for name, color in zip(webmail_products, WEB_COLORS)
+        ]
+        webmail.append(
+            ("Other", len(self.webmail) - sum(count for _, count, _ in webmail), NEUTRAL)
+        )
+        webmail_chart = _chart(webmail)
+        _shorten_web_labels(webmail_chart)
         pqc_ready = sum(self.tls.values())
         return {
             "start": _utc(end - WINDOW),
             "end": _utc(end),
             "published": _utc(time.time()),
             "web": web_chart,
+            "webmail": webmail_chart,
             "tls": _chart(
                 [
                     (NON_PQC_LABEL, len(self.tls) - pqc_ready, NEUTRAL),
@@ -278,44 +359,67 @@ def _tagged_endpoints(client, selected):
     return observations, missing
 
 
-def _add_page(counts, client, uids):
-    matches = _matching_tags(client, uids)
+def _product_contributions(counts, client, matches, observations, webmail_only):
+    """Fetch product evidence only for still unidentified HTTP endpoints."""
+    product_uids = [
+        uid
+        for uid, endpoint, _ in observations
+        if (
+            counts.webmail.get(endpoint) is None
+            if webmail_only
+            else not WEB_TAGS.isdisjoint(matches[uid])
+            and counts.web.get(endpoint) is None
+        )
+    ]
+    if not product_uids:
+        return {}
+    pipe = client.pipeline(transaction=False)
+    pipe.mget(*(f"contributions:{uid}" for uid in product_uids))
+    contributions = {
+        uid: json.loads(raw) if raw else {}
+        for uid, raw in zip(product_uids, pipe.execute()[0])
+    }
+    # Older observations may have only UID tags, or an incomplete port summary.
+    unambiguous = (
+        counts.webmail_unambiguous if webmail_only else counts.unambiguous
+    )
+    legacy = [
+        uid for uid in product_uids
+        if not contributions[uid] and unambiguous
+    ]
+    if legacy:
+        pipe = client.pipeline(transaction=False)
+        for uid in legacy:
+            pipe.smembers(f"tags:{uid}")
+        for uid, indexed_tags in zip(legacy, pipe.execute()):
+            matches[uid].update(
+                tag for tag in indexed_tags if tag.startswith("product:")
+            )
+    return contributions
+
+
+def _add_page(counts, client, uids, *, webmail_only=False):
+    matches = (
+        {uid: {WEBMAIL_TAG} for uid in uids}
+        if webmail_only else _matching_tags(client, uids)
+    )
     if not matches:
         return 0
     observations, missing = _tagged_endpoints(
         client, [uid for uid in uids if uid in matches]
     )
-    web_uids = [
-        uid
-        for uid, endpoint, _ in observations
-        if not WEB_TAGS.isdisjoint(matches[uid]) and counts.web.get(endpoint) is None
-    ]
-    contributions = {}
-    if web_uids:
-        pipe = client.pipeline(transaction=False)
-        pipe.mget(*(f"contributions:{uid}" for uid in web_uids))
-        contributions = {
-            uid: json.loads(raw) if raw else {}
-            for uid, raw in zip(web_uids, pipe.execute()[0])
-        }
-        # Older observations may have only UID tags, or an incomplete port summary.
-        legacy = [
-            uid for uid in web_uids if not contributions[uid] and counts.unambiguous
-        ]
-        if legacy:
-            pipe = client.pipeline(transaction=False)
-            for uid in legacy:
-                pipe.smembers(f"tags:{uid}")
-            for uid, indexed_tags in zip(legacy, pipe.execute()):
-                matches[uid].update(
-                    tag for tag in indexed_tags if tag.startswith("product:")
-                )
+    contributions = _product_contributions(
+        counts, client, matches, observations, webmail_only
+    )
 
     for uid, endpoint, port_tags in observations:
         tags = matches[uid]
         if uid in contributions and not contributions[uid] and port_tags:
             tags.update(tag for tag in port_tags if tag.startswith("product:"))
-        counts.observe(endpoint, tags, contributions.get(uid, {}))
+        counts.observe(
+            endpoint, tags, contributions.get(uid, {}),
+            charts=("webmail",) if webmail_only else ("web", "tls"),
+        )
     return missing
 
 
@@ -342,6 +446,34 @@ def _history_pages(client, end):
             score == last for _, score in rows
         )
         upper = last
+
+
+def _webmail_history(client, end, tags, busy, aborted):
+    """Prefilter webmail UIDs by indexed tag and 30-day observation time."""
+    candidates = []
+    seen_uids = set()
+    tagged = chain.from_iterable(
+        client.sscan_iter(f"tag:{tag}", count=BATCH) for tag in tags
+    )
+    while not aborted():
+        if busy():
+            time.sleep(1)
+            continue
+        uids = list(islice(tagged, BATCH))
+        if not uids:
+            break
+        uids = [uid for uid in uids if uid not in seen_uids]
+        seen_uids.update(uids)
+        if not uids:
+            continue
+        pipe = client.pipeline(transaction=False)
+        for uid in uids:
+            pipe.zscore("last_seen_index", uid)
+        for uid, seen in zip(uids, pipe.execute()):
+            if seen is not None and end - WINDOW <= seen <= end:
+                candidates.append((uid, seen))
+    candidates.sort(key=lambda item: (-item[1], item[0]))
+    return [uid for uid, _ in candidates]
 
 
 def _foreground_busy(raw):
@@ -371,9 +503,28 @@ def refresh_snapshot(raw, directory, stopping):
     generation = raw.get(ACTIVE) or ""
     # Live ingestion may already use newly committed rules during a historical retag.
     catalogue = read_json(raw, "desired") or read_json(raw, "published") or {}
-    counts = DetectionCounts(catalogue.get("rules", {}))
+    rules = catalogue.get("rules", {})
+    counts = DetectionCounts(rules)
     client = GenerationClient(raw, generation)
     missing = 0
+    webmail_uids = _webmail_history(
+        client, end, _webmail_candidate_tags(rules),
+        lambda: _foreground_busy(raw),
+        lambda: stopping() or (raw.get(ACTIVE) or "") != generation,
+    )
+    if stopping() or (raw.get(ACTIVE) or "") != generation:
+        return
+    for offset in range(0, len(webmail_uids), BATCH):
+        if stopping() or (raw.get(ACTIVE) or "") != generation:
+            return
+        while _foreground_busy(raw):
+            if stopping() or (raw.get(ACTIVE) or "") != generation:
+                return
+            time.sleep(1)
+        missing += _add_page(
+            counts, client, webmail_uids[offset : offset + BATCH],
+            webmail_only=True,
+        )
     pages = _history_pages(client, end)
     while not stopping():
         if (raw.get(ACTIVE) or "") != generation:

@@ -520,14 +520,18 @@ class ScanStatsTest(unittest.TestCase):
             self.assertIn("Post Quantum Cryptographic Security Protocols", charts)
             self.assertIn("Only SSL/TLS is audited here.", charts)
             self.assertIn('aria-current="page">Detections', charts)
-            self.assertIn("Scheduled daily at 03:10 UTC", charts)
+            self.assertIn(
+                f'<small class="text-muted">Updated {snapshot["published"]}</small>',
+                charts,
+            )
+            self.assertIn('id="detection-webmail">Webmail', charts)
             downloads = re.findall(
                 r'href="data:text/csv;charset=utf-8,([^"]+)"\s+download="([^"]+)"',
                 charts,
             )
             header = ["Detection", "Ports", "Share (%)"]
             dates = f'{snapshot["start"][:10]}_{snapshot["end"][:10]}'
-            self.assertEqual(len(downloads), 2)
+            self.assertEqual(len(downloads), 3)
             self.assertEqual(
                 {
                     name: list(csv.reader(StringIO(unquote(body), newline="")))
@@ -535,6 +539,7 @@ class ScanStatsTest(unittest.TestCase):
                 },
                 {
                     f"plum-web-servers-{dates}.csv": [header, ["Other", "1", "100.0"]],
+                    f"plum-webmail-{dates}.csv": [header, ["Other", "0", "0.0"]],
                     f"plum-post-quantum-cryptographic-security-protocols-{dates}.csv": [
                         header,
                         ["Non PQC Ciphers", "1", "100.0"],
@@ -542,6 +547,14 @@ class ScanStatsTest(unittest.TestCase):
                     ],
                 },
             )
+            previous_snapshot = dict(snapshot)
+            previous_snapshot.pop("webmail")
+            previous = template.render(
+                stats_tab="detections", refresh_time="03:10",
+                detections=previous_snapshot, **context,
+            )
+            self.assertIn('id="detection-web">Web servers', previous)
+            self.assertNotIn('id="detection-webmail"', previous)
             empty = template.render(
                 stats_tab="detections", refresh_time="03:10", detections=None, **context
             )
