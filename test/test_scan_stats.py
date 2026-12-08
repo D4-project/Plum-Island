@@ -481,6 +481,7 @@ class ScanStatsTest(unittest.TestCase):
             "detection_chart_csv"
         ]
         activity = activity_series(self.session, self.now)
+        activity["rows"][0]["ports_targeted"] = 50_201_519
         sample_ingestion_queue(self.session, self.now)
         ingestion = ingestion_series(self.session, self.now, "hour48")
         stats = dict.fromkeys(
@@ -566,6 +567,13 @@ class ScanStatsTest(unittest.TestCase):
             self.assertNotIn("Target CIDRs", graphs)
             self.assertEqual(graphs.count("<svg"), 3)
             self.assertNotIn("nan", graphs.lower())
+            ticks = re.findall(
+                r'<text class="stats-chart-label" x="(\d+)" y="34" text-anchor="end">(\d+)</text>',
+                graphs,
+            )
+            self.assertIn("50201519", [value for _, value in ticks])
+            self.assertEqual(len({x for x, _ in ticks}), 1)
+            self.assertGreaterEqual(int(ticks[0][0]), len("50201519") * 8)
             ingestion_html = template.render(stats_tab="ingestion", **context)
             self.assertIn('aria-current="page">Ingestion', ingestion_html)
             self.assertIn('value="hour48" selected', ingestion_html)
