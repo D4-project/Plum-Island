@@ -69,7 +69,9 @@ def read_snapshot(directory, filename=CACHE_FILE):
     except FileNotFoundError:
         return None
     if filename == CACHE_FILE:
-        _shorten_web_labels(snapshot["web"])
+        for key in ("web", "webmail"):
+            if key in snapshot:
+                _format_product_chart(snapshot[key])
         for row in snapshot["tls"]["slices"]:
             row["label"] = LEGACY_TLS_LABELS.get(row["label"], row["label"])
     return snapshot
@@ -127,10 +129,12 @@ def _chart(rows):
     return {"total": total, "slices": slices}
 
 
-def _shorten_web_labels(chart):
-    """Keep display labels short and distinct after counting by full product name."""
+def _format_product_chart(chart):
+    """Omit empty Other buckets and keep product labels short and distinct."""
     limit = 25
-    slices = chart["slices"]
+    slices = chart["slices"] = [
+        row for row in chart["slices"] if row["label"] != "Other" or row["count"] != 0
+    ]
     used = {row["label"] for row in slices if len(row["label"]) <= limit}
     for row in slices:
         name = row["label"]
@@ -266,7 +270,7 @@ class DetectionCounts:
             ("Other", len(self.web) - sum(count for _, count, _ in web), NEUTRAL)
         )
         web_chart = _chart(web)
-        _shorten_web_labels(web_chart)
+        _format_product_chart(web_chart)
         webmail_counts = Counter(self.webmail.values())
         webmail_products = sorted(
             (name for name in webmail_counts if name not in (None, "Other")),
@@ -280,7 +284,7 @@ class DetectionCounts:
             ("Other", len(self.webmail) - sum(count for _, count, _ in webmail), NEUTRAL)
         )
         webmail_chart = _chart(webmail)
-        _shorten_web_labels(webmail_chart)
+        _format_product_chart(webmail_chart)
         pqc_ready = sum(self.tls.values())
         return {
             "start": _utc(end - WINDOW),

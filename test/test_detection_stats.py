@@ -86,7 +86,7 @@ class DetectionStatsTest(unittest.TestCase):
         self.assertEqual(chart["total"], 3)
         self.assertEqual(
             {row["label"]: row["count"] for row in chart["slices"]},
-            {"MDaemon": 1, "OWA": 1, "Roundcube": 1, "Other": 0},
+            {"MDaemon": 1, "OWA": 1, "Roundcube": 1},
         )
         self.assertIn(("sscan", "tag:type:webmail", stats.BATCH), client.direct_reads)
         self.assertIn(
@@ -137,16 +137,18 @@ class DetectionStatsTest(unittest.TestCase):
             [(r["label"], r["count"]) for r in rows], [("Roundcube", 1), ("Other", 1)]
         )
 
-    def test_existing_tls_snapshot_shows_current_labels(self):
+    def test_existing_snapshot_shows_current_labels_and_omits_empty_other(self):
         counts = stats.DetectionCounts({})
         counts.observe((443, "192.0.2.1"), {"proto:tls"}, {})
         current = counts.snapshot(3_000_000, 0)
         with TemporaryDirectory() as work:
             path = Path(work)
-            old = counts.snapshot(3_000_000, 0)["tls"]
-            old["slices"][0]["label"] = "TLS only"
-            old["slices"][1]["label"] = "PQC ready"
-            stats.publish_snapshot(path, stats.CACHE_FILE, dict(current, tls=old))
+            old = counts.snapshot(3_000_000, 0)
+            old["tls"]["slices"][0]["label"] = "TLS only"
+            old["tls"]["slices"][1]["label"] = "PQC ready"
+            for key in ("web", "webmail"):
+                old[key]["slices"].append({"label": "Other", "count": 0})
+            stats.publish_snapshot(path, stats.CACHE_FILE, old)
             self.assertEqual(stats.read_snapshot(path), current)
 
     def test_latest_informative_observation_per_chart(self):
@@ -288,7 +290,6 @@ class DetectionStatsTest(unittest.TestCase):
                 (prefix[:24] + "…", 2),
                 (prefix, 1),
                 (prefix[:23] + "…2", 1),
-                ("Other", 0),
             ],
         )
         self.assertEqual(chart["total"], 4)
@@ -332,7 +333,7 @@ class DetectionStatsTest(unittest.TestCase):
         self.assertEqual(web["total"], 1)
         self.assertEqual(
             [(r["label"], r["count"]) for r in web["slices"]],
-            [("nginx", 1), ("Other", 0)],
+            [("nginx", 1)],
         )
 
     def test_each_open_tcp_port_counts_once_per_ip(self):

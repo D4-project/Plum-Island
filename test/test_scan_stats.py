@@ -509,6 +509,8 @@ class ScanStatsTest(unittest.TestCase):
             )
             detections = DetectionCounts({})
             detections.observe((8443, "192.0.2.1"), {"proto:tls", "proto:http"}, {})
+            webmail_tags = {"type:webmail", "product:roundcube"}
+            detections.observe((443, "192.0.2.1"), webmail_tags, {"roundcube": webmail_tags})
             snapshot = detections.snapshot(4_000_000, 0)
             charts = template.render(
                 stats_tab="detections",
@@ -516,7 +518,9 @@ class ScanStatsTest(unittest.TestCase):
                 detections=snapshot,
                 **context,
             )
-            self.assertEqual(charts.count('class="detection-distribution"'), 2)
+            self.assertEqual(charts.count('class="detection-distribution"'), 3)
+            self.assertIn("Other includes unidentified HTTP servers", charts)
+            self.assertNotIn("Other includes unidentified or ambiguous webmail", charts)
             self.assertIn("Post Quantum Cryptographic Security Protocols", charts)
             self.assertIn("Only SSL/TLS is audited here.", charts)
             self.assertIn('aria-current="page">Detections', charts)
@@ -539,7 +543,7 @@ class ScanStatsTest(unittest.TestCase):
                 },
                 {
                     f"plum-web-servers-{dates}.csv": [header, ["Other", "1", "100.0"]],
-                    f"plum-webmail-{dates}.csv": [header, ["Other", "0", "0.0"]],
+                    f"plum-webmail-{dates}.csv": [header, ["Roundcube", "1", "100.0"]],
                     f"plum-post-quantum-cryptographic-security-protocols-{dates}.csv": [
                         header,
                         ["Non PQC Ciphers", "1", "100.0"],
