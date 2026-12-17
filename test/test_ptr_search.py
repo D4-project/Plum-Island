@@ -95,10 +95,13 @@ class PtrSearchTest(TestCase):
         )
         cases = {
             "ptr.lk:EXAMPLE.org": {"old", "new", "other"},
+            "ptr.like:EXAMPLE.org": {"old", "new", "other"},
             "ptr.bg:old": {"old", "other"},
+            "ptr.begin:old": {"old", "other"},
             "ptr:old.example.org.": {"old", "other"},
             "lastptr.begin:mail": {"old", "new", "no-ptr"},
             "lastptr.like:mx.example": {"old", "new", "no-ptr"},
+            "lastptr.lk:mx.example": {"old", "new", "no-ptr"},
             "lastptr:mx.example.org.": {"old", "new", "no-ptr"},
             "lastptr.bg:old": {"other"},
             "ip:8.8.8.8 port:22 AND lastptr.bg:mx AND NOT ptr.bg:mail": {"old"},
@@ -148,7 +151,11 @@ class PtrSearchTest(TestCase):
     def test_ipv6_history_uses_one_address_spelling(self):
         """IPv6 observations remain visible through a differently spelled IP."""
         self.indexer.add_documents_batch(
-            [self.capture("ip6", ["mx.example.org"], 100, ip="2001:4860:0:0:0:0:0:8888")]
+            [
+                self.capture(
+                    "ip6", ["mx.example.org"], 100, ip="2001:4860:0:0:0:0:0:8888"
+                )
+            ]
         )
         self.assertEqual(
             read_ptr_history(self.store, "2001:4860::8888"),

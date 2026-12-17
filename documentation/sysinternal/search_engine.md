@@ -912,6 +912,57 @@ header and generic matching, OR/AND, overlapping dates, and pagination beyond 10
 The view tests load selected methods with AST extraction to avoid application startup;
 they do not exercise HTTP routes, browser rendering or live backend performance.
 
+[Search route tests](../../test/test_search_routes.py) start with
+[synthetic per-port reports](../../test/search_fixtures.py). They run the ingestion
+parser, two detection rules and the managed generation writer. Flask's test client
+then opens Search Scans, submits queries, follows cursors, loads tags and matching
+ports, expands histories and downloads IP lists. The read-only permission list
+comes from the installation role. The identity and access checks are simulated.
+Outbound HTTP requests during these operations fail the test.
+
+The query matrix checks explicit IP and UID expectations and requires a positive
+example for every search field, including header values. It includes a three-way
+substring search over HTTP titles, certificate subjects and issuers. Separate
+cases cover invalid filters, UTC boundaries, overlapping intervals, shared UIDs,
+IPv6 address matching, 137 IPs with tied timestamps, total versus page limits,
+session ownership, expiry and switching the active generation between pages.
+
+Run the same route suite from the repository root with either command.
+
+```bash
+.venv/bin/python -m test.run_search
+.venv/bin/python -m test.run_search --kvrocks /path/to/kvrocks
+```
+
+The first command uses the in-memory store included in normal test discovery.
+The second starts a disposable Kvrocks process using a private Unix socket.
+Pass the executable path. The runner creates temporary Flask settings, SQLite
+and index state, disables scheduler startup and removes the temporary directory
+on exit. Neither mode needs production data. These checks cover server-side
+rendering and JSON responses. Browser interaction and production latency need
+separate checks.
+
+[Generation search tests](../../test/test_search_generations.py) run the production
+generation reader against a synthetic store. They check expected UID sets under
+inheritance, replacement and deletion, and cap commands, pipeline executions and
+catalogue passes. The ceilings reflect current costs, including expensive
+substring fallbacks. Tighten them when an optimization lowers these costs.
+
+Run the [offline benchmark](../../test/benchmark_search.py) before and after a
+change with the same number of unrelated keys.
+
+```bash
+.venv/bin/python -m unittest test.test_search_generations test.test_search_consumer
+.venv/bin/python -m test.benchmark_search --keys 2000000 --max-pipelines 2000010
+```
+
+The benchmark streams synthetic keys through the three-field Trellix query
+with 594 candidate UIDs. It checks four expected matches, including one UID
+that matches two fields. On revision `4dc5552`, two million unrelated keys
+produced 2,000,010 simulated pipeline executions. The ceiling records this
+baseline. Lower it after reducing the number of calls. Elapsed time excludes
+network and disk I/O, so check latency separately on a representative backend.
+
 Before editing, identify affected producers, index keys, query consumers and date
 paths from the tables above. Record existing behavior with explicit expected UID
 sets; a test that only checks the new helper is insufficient.

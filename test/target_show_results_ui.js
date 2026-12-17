@@ -49,6 +49,10 @@ const requests = [];
 const received = [];
 const context = vm.createContext({
     window: {},
+    // A results row may disappear while its tag request is queued.
+    // Keep testing delivery to the callback even without a mounted badge.
+    document: {querySelector: () => null},
+    CSS: {escape: value => String(value)},
     AbortController,
     setTimeout,
     clearTimeout,

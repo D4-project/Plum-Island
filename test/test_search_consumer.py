@@ -12,7 +12,7 @@ from test.test_kvrocks_search import (
 from search_debug import debug_requested
 
 
-class SearchConsumerTest(unittest.TestCase):
+class SearchConsumerTest(unittest.TestCase):  # pylint: disable=too-many-public-methods
     """Real view execution, real indexer, in-memory backend with explicit UID sets."""
 
     def setUp(self):
@@ -223,6 +223,47 @@ class SearchConsumerTest(unittest.TestCase):
         self.assertEqual(set(full["results"]), {"8.8.8.8", "1.1.1.1"})
         self.assertEqual(page["results"], {"8.8.8.8": ["u1"]})
         self.assertEqual(page["timestamps"]["8.8.8.8"]["max_seen"], 200)
+
+    def test_title_and_certificate_disjunction_across_pages_and_export(self):
+        """Deduplicate one UID matching two fields without merging same-IP UIDs."""
+        self.add_doc(
+            "title", "192.0.2.1", (150, 200), {"http_title": "trellix console"}
+        )
+        self.add_doc("subject", "192.0.2.1", (210, 220), {"x509_subject": "cn=trellix"})
+        self.add_doc(
+            "both",
+            "192.0.2.2",
+            (290, 300),
+            {"x509_subject": "cn=trellix", "x509_issuer": "o=trellix"},
+        )
+        self.add_doc("overlap", "192.0.2.3", (190, 310), {"x509_issuer": "o=trellix"})
+        query = 'http_title.lk:"Trellix" OR x509_subject.lk:"Trellix" OR x509_issuer.lk:"Trellix"'
+        first = self.view.execute_search_page(query, 200, 300, limit=1)
+        self.assertEqual(first["results"], {"192.0.2.2": ["both"]})
+        self.assertTrue(first["pagination"]["has_more"])
+        second = self.view.execute_search_page(
+            query,
+            200,
+            300,
+            cursor_ts=first["pagination"]["next_cursor"],
+            seen_ips=set(first["results"]),
+            limit=1,
+        )
+        self.assertEqual(set(second["results"]), {"192.0.2.1"})
+        self.assertCountEqual(second["results"]["192.0.2.1"], ["subject", "title"])
+        self.assertFalse(second["pagination"]["has_more"])
+        capped = self.view.execute_search_page(query + " limit:1", 200, 300)
+        self.assertEqual(capped["results"], first["results"])
+        self.assertFalse(capped["pagination"]["has_more"])
+        exported = self.view.execute_search(query, 200, 300)
+        self.assertEqual(
+            {ip: sorted(uids) for ip, uids in exported["results"].items()},
+            {
+                "192.0.2.1": ["subject", "title"],
+                "192.0.2.2": ["both"],
+                "192.0.2.3": ["overlap"],
+            },
+        )
 
     def test_prefix_disjunction_and_exclusion_through_debug_page_and_export(self):
         """Compare Boolean prefix matching across exports, pages and debug."""
