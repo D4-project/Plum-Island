@@ -183,6 +183,22 @@ fqdn_requested.lk:ttrenov.lu port:443
 http_header:cache-control http_headval:x-powered-by.lk:php
 ```
 
+## CPE identity tags
+
+Store CPE identities as `cpe:/a:vendor:product` (application),
+`cpe:/h:vendor:product` (hardware), or `cpe:/o:vendor:product` (operating system).
+Search with `tag:cpe:/a:zabbix:zabbix`. The compact spelling
+`tag:cpe:a:zabbix:zabbix` is accepted as an alias and normalized before lookup.
+The same conversion applies to hardware and OS tags, quoted values, Boolean
+expressions and NOT operands. Text inside other fields is not rewritten.
+
+This is an exact tag lookup, not a prefix or wildcard search. Historical tags
+stored without the slash require updated rule import followed by a full managed
+index rebuild with retagging from observations. Query normalization alone does
+not migrate stored memberships. Incremental rule comparison can normalize both
+old and new tags to the same spelling and miss these historical memberships;
+do not rely on an incremental retag for this migration.
+
 ## Saving report queries
 
 Report creation and editing validate the Search query before saving, including

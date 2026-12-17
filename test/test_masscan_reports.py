@@ -90,7 +90,10 @@ class SavedReportTests(TestCase):
         port = {"portid": "2222", "scripts": [detection]}
         self.check_tags(port, ["proto:ssh"])
         detection["output"] = "SSH-2.0-OpenSSH_9.6"
-        doc = self.check_tags(port, ["proto:ssh", "product:openssh", "vendor:openssh"])
+        doc = self.check_tags(
+            port,
+            ["proto:ssh", "product:openssh", "vendor:openssh", "cpe:/a:openbsd:openssh"],
+        )
         self.assertEqual(doc["banner"], [detection["output"]])
 
     def test_rdp_requires_service_evidence(self):
