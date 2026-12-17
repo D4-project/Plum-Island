@@ -1965,6 +1965,11 @@ class KVSearchView(BaseView):
                     msg_error = f"Empty value for keyword: {key}"
                     continue
 
+            if base_key == "tag":
+                # CPE aliases resolve to the URI-style identity stored in the index.
+                if value[:6].lower() in {"cpe:a:", "cpe:h:", "cpe:o:"}:
+                    value = "cpe:/" + value[4:]
+
             if base_key == "engine":
                 value = value.strip().lower()
                 if value not in {"nmap", "masscan"}:

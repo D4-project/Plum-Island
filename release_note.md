@@ -1,5 +1,10 @@
 # Unreleased
 
+- Use URI-style CPE identity tags (`cpe:/a:vendor:product`). Normalize compact
+  CPE tag searches (`tag:cpe:a:...`, also h/o) before exact lookup. Import the
+  updated rules and run a full managed index rebuild with retagging to migrate
+  historical slashless memberships; incremental retagging is insufficient.
+
 - Release the SQLite writer between small batches when reconciling legacy Masscan
   jobs. A late report for one retired job’s sibling leaves the target due for a
   full replacement pass. Profile deletion between batches leaves other profiles
