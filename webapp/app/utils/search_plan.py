@@ -6,10 +6,10 @@ from itertools import chain, islice
 import time
 
 try:
-    from .index_generations import GenerationClient
+    from .search_postings import posting_matches, probe_members
     from .search_query import Expression, combine, query_expression
 except ImportError:
-    from index_generations import GenerationClient
+    from search_postings import posting_matches, probe_members
     from search_query import Expression, combine, query_expression
 
 
@@ -147,11 +147,12 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
         }
         self.counts = {}
         self.cache = {}
-        self.batch_prefixes = None
+        self.batch_catalogues = None
         self.batch_window = batch_window
         self.hostname_matches = {}
         self.estimates = {}
         self.events = []
+        self.batch_costs = {}
         self._read_counts()
         self.estimate(self.plan)
         self.planning_ms = (time.perf_counter() - started) * 1000
@@ -201,65 +202,85 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
                 estimate is None,
                 scoped if scoped is not None else float("inf"),
                 estimate if estimate is not None else float("inf"),
+                # A literal prefix has a seekable key range. A substring may
+                # otherwise visit the entire catalogue before scope reduction.
+                child.kind == "term" and child.fields[0][0].endswith((".lk", ".like")),
             )
 
         return sorted(node.children, key=rank)
 
     def _term_matches(self, node, scope):
-        """Read a single predicate using the storage semantics for its field."""
+        """Return the matching UIDs and the actual read strategy for diagnostics."""
         field, (value,) = node.fields[0]
         base, _, modifier = field.partition(".")
         if field == "engine":
-            result = self.indexer.get_engine_uids(value, scope)
-        elif base in {"ptr", "lastptr"}:
-            result = self.indexer.get_ptr_uids(field, value, scope)
-        elif field == "net":
-            # Reused predicates need a root-scope cache; other CIDRs can
-            # filter IP mappings inside the already narrowed candidates.
+            return self.indexer.get_engine_uids(value, scope), "engine"
+        if base in {"ptr", "lastptr"}:
+            return self.indexer.get_ptr_uids(field, value, scope), "ptr"
+        if field == "net":
             network_scope = self.scope if self.uses[node] > 1 else scope
-            # Preserve indexed-mask resolution and final IP checks.
             # pylint: disable-next=protected-access
-            result = self.indexer._get_uids_for_net_value(value, network_scope)
-        elif (
-            self.batch_prefixes is not None
+            return self.indexer._get_uids_for_net_value(value, network_scope), "network"
+        if base == "http_headval" or modifier not in {"", "bg", "begin", "lk", "like"}:
+            return self._legacy_matches(node, scope), "legacy"
+        if modifier:
+            return self._text_matches(base, modifier, value, scope)
+        return self._exact_matches(node, scope)
+
+    def _exact_matches(self, node, scope):
+        """Only cache exact memberships that can be reused across OR branches."""
+        key = _counter_key(node)
+        candidates = self.scope if self.uses[node] > 1 else scope
+        if candidates is not None and self.counts.get(key, 0) > len(candidates):
+            return probe_members(self.indexer.r, key, candidates), "smismember"
+        return set(self.indexer.r.smembers(key)), "smembers"
+
+    def _legacy_matches(self, node, scope):
+        """Keep the original matcher for order-sensitive and legacy criteria."""
+        if scope is None:
+            return set(self.indexer.get_uids_by_criteria(node.criteria()))
+        return set(self.indexer.get_uids_by_criteria_scoped(node.criteria(), scope))
+
+    def _text_matches(self, field, modifier, value, scope):
+        """Seek prefixes directly and prefer verified UID pairs for substrings."""
+        if modifier in {"bg", "begin"}:
+            keys = self._matching_keys(f"{field}:{value}")
+            batched = self.batch_catalogues is not None
+            hits = posting_matches(self.indexer.r, keys, scope, probe=batched)
+            return hits, "prefix_probe" if batched else "prefix"
+        if (
+            self.batch_catalogues is not None
             and self.batch_window is not None
-            and base == "fqdn_requested"
-            and modifier in {"lk", "like"}
+            and field == "fqdn_requested"
         ):
-            result = self._batch_requested_names(value, scope)
-        elif (
-            self.batch_prefixes is not None
-            and base != "http_headval"
-            and modifier in {"", "bg", "begin"}
+            return self._batch_requested_names(value, scope), "requested_names"
+        prefix = field + ":"
+        if (
+            self.batch_catalogues is None
+            or (prefix, value) not in self.batch_catalogues
         ):
-            result = self._batch_members(f"{base}:{value}", modifier)
-        elif "." not in field and field != "http_headval":
-            result = set(self.indexer.r.smembers(f"{field}:{value}"))
-        elif scope is None:
-            result = set(self.indexer.get_uids_by_criteria(node.criteria()))
-        else:
-            result = set(
-                self.indexer.get_uids_by_criteria_scoped(node.criteria(), scope)
+            # Reordering a prefix before a substring can turn a catalogue
+            # lookup into a small UID probe. Do not lose forward-only rows.
+            hits = self.indexer.scoped_substring(
+                field, value, scope, narrowed=scope is not self.scope
             )
-        return result
+            if hits is not None:
+                return hits, "uid_values"
+        keys = self._matching_keys(prefix, value)
+        return posting_matches(self.indexer.r, keys, scope), "substring_scan"
 
     def _leaf(self, node, scope):
+        if self.diagnostics is not None:
+            started = time.perf_counter()
+            before = self._read_totals()
         cached = node in self.cache
         if cached:
-            result = self.cache[node]
+            result, strategy = self.cache[node], "cache"
         elif node.kind == "legacy":
-            # Original root scope is deliberate: the unscoped header fallback
-            # is not equivalent to calling the scoped matcher after reordering.
-            if self.scope is None:
-                result = set(self.indexer.get_uids_by_criteria(node.criteria()))
-            else:
-                result = set(
-                    self.indexer.get_uids_by_criteria_scoped(
-                        node.criteria(), self.scope
-                    )
-                )
+            # Header groups depend on the original scope and field order.
+            result, strategy = self._legacy_matches(node, self.scope), "legacy"
         else:
-            result = self._term_matches(node, scope)
+            result, strategy = self._term_matches(node, scope)
             # Cache only repeated direct predicates, scoped to this execution's
             # root, never a narrower branch whose omissions would poison reuse.
             if self.uses[node] > 1 and _counter_key(node) is not None:
@@ -268,9 +289,14 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
                 self.cache[node] = result
         result = result.intersection(scope) if scope is not None else set(result)
         if self.diagnostics is not None:
+            commands, pipelines = self._read_totals()
             self.events.append(
                 {
                     "predicate": self.labels[node],
+                    "strategy": strategy,
+                    "elapsed_ms": (time.perf_counter() - started) * 1000,
+                    "commands": commands - before[0],
+                    "pipelines": pipelines - before[1],
                     "estimate": self.estimate(node),
                     "input_uids": None if scope is None else len(scope),
                     "matched_uids": len(result),
@@ -279,6 +305,15 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
                 }
             )
         return result
+
+    def _read_totals(self):
+        """Use existing request counters without issuing diagnostic reads."""
+        stats = getattr(self.diagnostics, "kvrocks", {})
+        commands = sum(
+            row["direct_calls"] + row["pipeline_calls"]
+            for row in stats.get("commands", {}).values()
+        )
+        return commands, stats.get("pipeline_executions", 0)
 
     def _evaluate(self, node, scope):
         if scope is not None and not scope:
@@ -301,42 +336,19 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
                 break
         return set(result or [])
 
-    def _prefix_keys(self, prefix):
-        """Cache small catalogues and stream wider prefixes without retaining them."""
-        if prefix in self.batch_prefixes:
-            return self.batch_prefixes[prefix]
-        # Use the same literal-prefix escaping as an unrestricted lookup.
-        # pylint: disable-next=protected-access
-        pattern = self.indexer._escape_redis_glob(prefix) + "*"
-        keys = (
-            key
-            for key in self.indexer.r.scan_iter(match=pattern)
-            if key.startswith(prefix)
-        )
+    def _matching_keys(self, prefix, substring=""):
+        """Cache small catalogues and stream wider matches without retaining them."""
+        cache_key = prefix, substring
+        if self.batch_catalogues is None:
+            return self.indexer.matching_keys(prefix, substring)
+        if cache_key in self.batch_catalogues:
+            return self.batch_catalogues[cache_key]
+        keys = self.indexer.matching_keys(prefix, substring)
         first = tuple(islice(keys, 129))
         if len(first) > 128:
             return chain(first, keys)
-        self.batch_prefixes[prefix] = first
+        self.batch_catalogues[cache_key] = first
         return first
-
-    def _batch_members(self, key, modifier):
-        """Probe forward indexes only for the current batch, including legacy data."""
-        if not modifier and self.counts.get(key, 0) <= len(self.scope):
-            return set(self.indexer.r.smembers(key))
-        keys = iter(self._prefix_keys(key)) if modifier else iter((key,))
-        candidates = tuple(self.scope)
-        matched = set()
-        while group := list(islice(keys, 16)):
-            pipe = self.indexer.r.pipeline(transaction=False)
-            for name in group:
-                pipe.smismember(name, candidates)
-            for flags in pipe.execute():
-                matched.update(
-                    uid for uid, present in zip(candidates, flags) if present
-                )
-            if len(matched) == len(candidates):
-                break
-        return matched
 
     def _batch_requested_names(self, needle, scope):
         """Probe per-UID names. Legacy rows need at most one catalogue pass per needle."""
@@ -364,13 +376,7 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
         client = self.indexer.r
         window = self.batch_window()
 
-        def contains(key):
-            return needle in key.partition(":")[2]
-
-        if isinstance(client, GenerationClient):
-            keys = client.scan_iter(match="fqdn_requested:*", predicate=contains)
-        else:
-            keys = filter(contains, client.scan_iter(match="fqdn_requested:*"))
+        keys = self.indexer.matching_keys("fqdn_requested:", needle)
         matched = set()
         while names := list(islice(keys, 32)):
             pipe = client.pipeline(transaction=False)
@@ -384,12 +390,22 @@ class CandidatePlanner:  # pylint: disable=too-many-instance-attributes
 
     def execute_batch(self, uids):
         """Reuse the plan and small prefix catalogues across bounded UID batches."""
-        if self.batch_prefixes is None:
-            self.batch_prefixes = {}
+        if self.batch_catalogues is None:
+            self.batch_catalogues = {}
         self.scope = set(uids)
         self.cache.clear()
         self.events = []
-        return self.execute()
+        result = self.execute()
+        if self.diagnostics is not None:
+            # Keep steps for the last batch, plus bounded totals across batches.
+            for step in self.events:
+                costs = self.batch_costs.setdefault(step["predicate"], {})
+                totals = costs.setdefault(step["strategy"], Counter())
+                totals["calls"] += 1
+                for key in ("commands", "pipelines", "elapsed_ms"):
+                    totals[key] += step[key]
+            self.diagnostics.planner["batch_totals"] = self.batch_costs
+        return result
 
     def execute(self):
         """Return matching UIDs and opt-in anonymous plan diagnostics."""

@@ -587,7 +587,12 @@ class SearchMatchingTest(unittest.TestCase):
                     [pattern for pattern, _ in store.scans], [f"{field}:*"]
                 )
                 if condition in {"large scope", "unsupported field"}:
-                    self.assertEqual(store.batches, [])
+                    # The forward fallback may batch membership checks, but
+                    # must not consult untrusted per-UID values or coverage.
+                    self.assertEqual(
+                        {cmd[1] for _, batch in store.batches for cmd in batch},
+                        {f"{field}:welcome aem"},
+                    )
 
     def test_repeated_values_multifield_and_inputs_unchanged(self):
         indexer = sample_indexer()

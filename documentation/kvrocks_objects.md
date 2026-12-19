@@ -223,9 +223,10 @@ SMEMBERS {field}:{value}
   `SCAN MATCH {field}:{escaped-value}*`. Plum checks the literal prefix before
   reading matching UID sets.
 - `field.lk:value` or `field.like:value` tests whether a value contains the
-  requested text. For small, covered scopes in a managed generation, title,
-  server and banner lookups can read `{field}s:{uid}` directly and verify positive
-  matches. Other scopes scan `{field}:*`.
+  requested text. Covered scopes can use paired `{field}s:{uid}` values for
+  titles, servers, banners, requested names and certificate subjects or issuers.
+  The fallback scans `{field}:*` and rejects unrelated keys before ownership checks.
+  See [search internals](sysinternal/search_engine.md) for coverage checks and limits.
 
 The result set is built by intersecting fields inside one query group.
 `OR` queries are evaluated as separate groups and unioned by the caller.
@@ -327,7 +328,8 @@ count,value
 The search candidate planner reuses `SCARD` on these reverse sets to order exact
 predicates and estimate indexed CIDR scopes. These are per-value counts, not one
 count per field type or a new stored statistics object. Counts are global (not
-date-scoped), read per execution and used only as ordering hints. Modifiers have
+date-scoped). They guide term ordering and the choice between reading a set
+and probing the surviving UIDs with `SMISMEMBER`. Modifiers have
 unknown estimates; `/24` parent counts bound narrower CIDRs. No schema migration,
 new counter maintenance or index rebuild is needed. See
 [candidate planning](sysinternal/search_engine.md#candidate-planning-254).

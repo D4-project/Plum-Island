@@ -7,10 +7,12 @@ It contains all the logic to find something.
 
 try:
     from .kvrocks_document_index import KvrocksDocumentIndex
+    from .search_postings import posting_matches, probe_members
     from .index_generations import GenerationClient, READER_SCOPE
     from .ptr_index import read_latest_ptrs
 except ImportError:
     from kvrocks_document_index import KvrocksDocumentIndex
+    from search_postings import posting_matches, probe_members
     from index_generations import GenerationClient, READER_SCOPE
     from ptr_index import read_latest_ptrs
 import ipaddress
@@ -45,6 +47,11 @@ class KVrocksIndexer(KvrocksDocumentIndex):
         {"http_title", "http_server", "banner", "fqdn_requested"}
     )
     SCOPED_SUBSTRING_LIMIT = 128
+    # One Discovery count batch. Larger windows share a single catalogue pass.
+    SUBSTRING_WINDOW_LIMIT = 2048
+    CERTIFICATE_FIELDS = frozenset(
+        {"x509_subject", "x509_issuer", "x509_subject_cn", "x509_issuer_cn"}
+    )
     PTR_FIELDS = frozenset({"ptr", "lastptr"})
     PTR_BATCH_SIZE = 256
     TAG_CATALOGUE_BATCH_SIZE = 500
@@ -284,44 +291,54 @@ class KVrocksIndexer(KvrocksDocumentIndex):
         """
         return "".join(f"\\{char}" if char in "\\*?[]" else char for char in str(value))
 
+    def matching_keys(self, prefix, substring=""):
+        """Filter literal values before resolving ownership, including tombstones."""
+        pattern = self._escape_redis_glob(prefix) + "*"
+
+        def matches(key):
+            return key.startswith(prefix) and substring in key[len(prefix) :]
+
+        count = 500 if isinstance(self.r, GenerationClient) else None
+        return _scan_matching_keys(self.r, pattern, count, matches)
+
     def _get_uids_for_prefix(self, key_prefix, value, scoped_uids=None):
         """Seek the literal field and value prefix in each visible generation."""
         if scoped_uids is not None and not scoped_uids:
             return set()
         prefix = f"{key_prefix}{value}"
-        matches = set()
-        for key in self.r.scan_iter(match=f"{self._escape_redis_glob(prefix)}*"):
-            if not key.startswith(prefix):
-                continue
-            uids = self.r.smembers(key)
-            matches.update(uids if scoped_uids is None else uids & scoped_uids)
-        return matches
+        return posting_matches(self.r, self.matching_keys(prefix), scoped_uids)
 
-    def _match_small_substring_scope(self, field, value, uids):
+    def _match_small_substring_scope(self, field, value, uids, *, require_values=False):
         """Use per-UID values when managed coverage supports absence checks."""
-        if (
-            len(uids) > self.SCOPED_SUBSTRING_LIMIT
-            or field not in self.SCOPED_SUBSTRING_FIELDS
-        ):
-            return None
-
         client = self.r
-        if not isinstance(client, GenerationClient) or not client.chain()[0]:
+        if (
+            not isinstance(client, GenerationClient)
+            or len(uids) > self.SCOPED_SUBSTRING_LIMIT
+            or not (
+                field in self.SCOPED_SUBSTRING_FIELDS
+                or (require_values and field in self.CERTIFICATE_FIELDS)
+            )
+            or not client.chain()[0]
+        ):
             return None
         candidates = sorted(uids)
         pipe = client.pipeline(transaction=False)
-        for uid in candidates:
-            pipe.get(f"coverage:{uid}")
-        if not all(pipe.execute()):
+        pipe.mget(*(f"coverage:{uid}" for uid in candidates))
+        if not all(pipe.execute()[0]):
             return None
 
         for uid in candidates:
             pipe.smembers(f"{field}s:{uid}")
+        rows = pipe.execute()
+        # Newly accelerated cases must not treat a missing reverse index as
+        # proof of absence. Verify even non-matching values against the posting.
+        if require_values and not all(rows):
+            return None
         matches = [
             (uid, indexed)
-            for uid, values in zip(candidates, pipe.execute())
+            for uid, values in zip(candidates, rows)
             for indexed in values
-            if value in indexed
+            if require_values or value in indexed
         ]
         if not matches:
             return set()
@@ -332,7 +349,27 @@ class KVrocksIndexer(KvrocksDocumentIndex):
             pipe.sismember(f"{field}:{indexed}", uid)
         if not all(pipe.execute()):
             return None
-        return {uid for uid, _ in matches}
+        return {uid for uid, indexed in matches if value in indexed}
+
+    def scoped_substring(self, field, value, scope, *, narrowed=False):
+        """Return verified UID matches or None to request the forward catalogue."""
+        if scope is None or len(scope) > self.SUBSTRING_WINDOW_LIMIT:
+            return None
+        require_values = (
+            narrowed
+            or len(scope) > self.SCOPED_SUBSTRING_LIMIT
+            or field in self.CERTIFICATE_FIELDS
+        )
+        matches = set()
+        remaining = iter(scope)
+        while batch := list(islice(remaining, self.SCOPED_SUBSTRING_LIMIT)):
+            hits = self._match_small_substring_scope(
+                field, value, batch, require_values=require_values
+            )
+            if hits is None:
+                return None
+            matches.update(hits)
+        return matches
 
     def _get_uids_for_substring(self, field, value, scoped_uids):
         """Match a substring using a bounded candidate scope or the value index."""
@@ -341,11 +378,9 @@ class KVrocksIndexer(KvrocksDocumentIndex):
         local = self._match_small_substring_scope(field, value, scoped_uids)
         if local is not None:
             return local
-        matches = set()
-        for key in self.r.scan_iter(f"{field}:*"):
-            if value in key.split(":", 1)[1]:
-                matches.update(self.r.smembers(key).intersection(scoped_uids))
-        return matches
+        return posting_matches(
+            self.r, self.matching_keys(f"{field}:", value), scoped_uids
+        )
 
     def get_ptr_uids(self, field, value, scoped_uids=None):
         """Find PTR evidence, with latest selection independent of the UID scope."""
@@ -489,19 +524,9 @@ class KVrocksIndexer(KvrocksDocumentIndex):
         if suffix in ("begin", "bg"):
             return self._get_uids_for_prefix(key_prefix, search_value, scoped_uids)
 
-        matching_uids = set()
-        escaped_prefix = f"http_headval:{self._escape_redis_glob(header_name)}:"
-        for key in self.r.scan_iter(match=f"{escaped_prefix}*"):
-            if not key.startswith(key_prefix):
-                continue
-            indexed_value = key[len(key_prefix) :]
-            if not self._modifier_matches(indexed_value, search_value, suffix):
-                continue
-            key_uids = set(self.r.smembers(key))
-            if scoped_uids is not None:
-                key_uids.intersection_update(scoped_uids)
-            matching_uids.update(key_uids)
-        return matching_uids
+        return posting_matches(
+            self.r, self.matching_keys(key_prefix, search_value), scoped_uids
+        )
 
     def get_engine_uids(self, engine, scoped_uids=None):
         """Only Masscan is indexed; all other existing reports default to Nmap."""
@@ -524,17 +549,7 @@ class KVrocksIndexer(KvrocksDocumentIndex):
                 else set()
             )
         else:
-            matches = set()
-            values = list(candidates)
-            for offset in range(0, len(values), 5000):
-                group = values[offset : offset + 5000]
-                pipe = self.r.pipeline(transaction=False)
-                for start in range(0, len(group), 500):
-                    pipe.smismember("engine:masscan", group[start : start + 500])
-                membership = chain.from_iterable(pipe.execute())
-                matches.update(
-                    uid for uid, present in zip(group, membership) if present
-                )
+            matches = probe_members(self.r, "engine:masscan", candidates)
         if engine == "masscan":
             return matches
         return candidates.difference(matches) if matches else candidates

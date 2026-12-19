@@ -682,7 +682,10 @@ into the page. Keep the query and selected dates separately when comparing runs.
 
 The `planner` object records planning time (including count reads), estimated
 candidate counts, anonymous predicate IDs and evaluation order, scope/result
-sizes, and reused predicates. `null` estimates mean unknown. Counter reads appear
+sizes, and reused predicates. For each step, `strategy` shows how Plum read the
+index. `elapsed_ms`, `commands` and `pipelines` measure the work for that step.
+A search with `limit:` also reports `batch_totals` across batches by predicate
+and strategy. The step list shows the latest batch. `null` estimates mean unknown. Counter reads appear
 under Kvrocks `SCARD` totals even when diagnostics are disabled; enabling `debug`
 does not add search commands. Counts are global per indexed value, not per date
 window. HTTP-header groups retain their legacy evaluation path and are marked

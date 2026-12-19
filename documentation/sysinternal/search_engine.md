@@ -249,20 +249,31 @@ http_headval:x-powered-by.lk:php
 => [{"http_headval.lk": ["x-powered-by:php"]}]
 ```
 
-Exact generic matching reads `SMEMBERS {field}:{value}`. `.like`/`.lk` normally
-scan `{field}:*` and test whether the value contains the search text. For a scope
-of at most 128 UIDs in a managed generation, `http_title`, `http_server` and
-`banner` can use the paired value sets for those UIDs. Each UID must have a
-coverage record. Verify positive matches through the value-to-UID index and fall
-back to the regular key scan if coverage is missing or a membership differs.
-This also applies after an exact criterion narrows a full search. `.begin`/`.bg`
-send `SCAN MATCH {field}:{escaped-value}*` through the generation reader, so
-Kvrocks can seek directly to the value prefix. Plum still checks the returned
-keys against that literal prefix. This applies to paged UI and Discovery search
-and to full search/export. Filtered scan preparation tests values per UID.
+For exact terms, the planner compares the global posting size with the surviving
+UID count. It probes a larger posting using `SMISMEMBER` in chunks of 500 UIDs,
+up to ten chunks per pipeline. Otherwise it reads the set with `SMEMBERS`.
+[Posting reads](../../webapp/app/utils/search_postings.py) use the pinned
+generation throughout the request. Repeated exact terms use the root scope
+so later OR branches can reuse their results safely.
 
-`_modifier_matches(indexed_value, search_value, suffix)` has that exact argument
-order. Swapping the final two arguments changes matching results.
+Generic `.like`/`.lk` uses literal substring matching. For a managed scope of up
+to 2,048 candidates, the planner can read paired values in batches of 128 for
+`http_title`, `http_server`, `banner`, `fqdn_requested`, `x509_subject`,
+`x509_issuer` and their two certificate CN fields. A coverage link must exist
+for every UID. The original small-scope matcher verifies positives. Certificate
+reads, larger scopes and scopes narrowed by another term additionally require
+nonempty per-UID values and verify each against the forward posting. A missing
+link or inconsistent pair triggers a forward lookup for the whole predicate.
+The limited requested-name path retains its separate history handling.
+
+The forward fallback scans `{field}:*`. It tests the literal text before
+resolving ownership of matching keys. The reader still checks shadowed keys
+and tombstones. Generic `.begin`/`.bg` uses the escaped literal prefix as a
+seek range and verifies it before the ownership check. For scoped reads the
+planner groups up to 16 visible keys and probes small intersections directly.
+Larger groups use cardinality hints to choose membership probes or set reads.
+Batched searches can reuse up to 128 matching keys per predicate within the
+same planner. Filtered scan preparation continues to test values per UID.
 
 HTTP values use `_parse_http_headval_term` and `_get_uids_for_http_headval`.
 The header name is exact; a modifier applies only to its value. A prefix scan
@@ -311,27 +322,30 @@ have global count estimates; `/16`–`/24` CIDRs use their indexed scope, narrow
 CIDRs use the `/24` parent count as an upper bound, broader networks and modifiers
 have unknown estimates. AND estimates use the smallest known positive count;
 OR sums estimates only when all are known (overlap can overestimate).
-Counts only select evaluation order, never skip a matching predicate solely
-because its count was zero. Concurrent index changes retain existing non-snapshot
+Counts guide evaluation order and the choice of read strategy. A zero estimate
+still requires a lookup. Concurrent index changes retain existing non-snapshot
 semantics. A backend failure propagates instead of producing partial results.
 
 Conjunctions evaluate bounded positive operands first, known selective estimates
-before unknown ones. Exclusions operate only on those candidates. Repeated direct
-predicates cache UID sets only within this execution's original scope, not a
-restricted branch. Current date windows, UID-level matching, result sorting,
+before unknown ones. For equal estimates the planner puts literal substring
+terms after prefix terms. Exclusions operate only on the remaining candidates.
+Repeated direct predicates cache UID sets within the original execution scope.
+Current date windows, UID-level matching, result sorting,
 pagination and export/history scopes are unchanged. No auth or route changes.
 
 Compatibility exceptions are deliberate: IP/net terms within each legacy flat
 criteria leaf form a union. Parenthesized operands intersect normally. Positive
 criteria containing `http_headval` stay an opaque legacy leaf, evaluated against
-the original request scope with their original field order; this preserves the
-order-sensitive header fallback. Generic substring/prefix and legacy `.not`/`.nt`
-matching delegate to the existing helpers. Substring scans and large exact set
-transfers can remain expensive with a small UID seed.
+the original request scope with their original field order. Legacy `.not`/`.nt`
+terms keep their existing matching semantics.
 
 `debug.planner` contains planning milliseconds (including counters), root and
 predicate estimates, anonymous predicate IDs, field names, evaluation order,
-scope sizes, result sizes and cache/legacy flags; no searched values or UIDs.
+scope sizes, result sizes and cache/legacy flags. Each step reports the chosen
+`strategy`, `elapsed_ms`, physical command count and pipeline executions.
+For capped searches, `steps` describes the most recent batch and `batch_totals`
+summarizes all batches by predicate and strategy. Neither includes search
+values or UIDs.
 Debug on/off performs identical searches and backend commands. This planner is
 experimental for performance: local comparisons do not substitute for the
 representative deployment gate below, including concurrent page responsiveness.
@@ -560,12 +574,10 @@ asynchronous rendering.
 
 ### Remaining cost centers
 
-Broad substring searches scan field keys, and prefix searches scan the matching
-key range. Both read full matching sets on the value-to-UID path. Small scopes
-with managed coverage can skip that scan for titles, HTTP servers and banners.
-The initial unscoped substring fallback can still read all sets for its base
-field. A narrow date scope reduces the intersection size without bounding a
-single set's size on the fallback path.
+The date window limits eligible results. Catalogue fallbacks can still scan
+field keys outside that window. Unscoped exports read full matching postings
+before the interval-overlap check. Very common substrings can match more keys
+than the small catalogue cache holds and require repeated scans across batches.
 Multiple OR groups or values can repeat work. Asynchronous enrichment improves
 time to first display while adding later requests; it does not eliminate total
 history/tag work.
@@ -927,6 +939,26 @@ cases cover invalid filters, UTC boundaries, overlapping intervals, shared UIDs,
 IPv6 address matching, 137 IPs with tied timestamps, total versus page limits,
 session ownership, expiry and switching the active generation between pages.
 
+For three `.lk` terms joined by `AND`, the route suite checks explicit
+`from_ts` and `to_ts` bounds and a frozen `since:1` search with `debug`.
+All four boundary observations match the text. The two on the endpoints must
+appear and those one second outside must be absent. The suite also checks
+pagination across a change of UTC day, a total cap, an exact port filter and
+an observation replayed after the window. The replay still qualifies for the
+interval-overlap export.
+
+Mixed queries exercise one through six terms in forward and reverse order,
+combining exact matches, prefixes and substrings. Each term is also replaced
+with a miss in turn. The six-term case runs with `since:1` and with and without
+a total limit. An additional `OR` branch uses the legacy HTTP header matcher
+with an optional `AND NOT` exclusion.
+
+Check read volume separately from result correctness. Keep the window UIDs
+fixed and add unrelated values outside it. Compare `debug.window`, the UID
+counts in `debug.planner.steps`, `SCAN` reply items and pipeline executions.
+A small result set alone does not establish that the engine avoided reading
+keys outside the window.
+
 Run the same route suite from the repository root with either command.
 
 ```bash
@@ -953,15 +985,35 @@ change with the same number of unrelated keys.
 
 ```bash
 .venv/bin/python -m unittest test.test_search_generations test.test_search_consumer
-.venv/bin/python -m test.benchmark_search --keys 2000000 --max-pipelines 2000010
+.venv/bin/python -m test.benchmark_search --keys 2000000 --max-pipelines 22
 ```
 
 The benchmark streams synthetic keys through the three-field Trellix query
 with 594 candidate UIDs. It checks four expected matches, including one UID
 that matches two fields. On revision `4dc5552`, two million unrelated keys
-produced 2,000,010 simulated pipeline executions. The ceiling records this
-baseline. Lower it after reducing the number of calls. Elapsed time excludes
+produced 2,000,010 simulated pipeline executions. Filtering before ownership checks
+reduces this to 22 while still streaming all two million keys. Elapsed time excludes
 network and disk I/O, so check latency separately on a representative backend.
+
+### Local comparison against `0fda244`
+
+The HTTP test client queried a disposable Kvrocks server over a Unix socket.
+The synthetic window held 12,189 UIDs. Each of the three value catalogues also
+had 4,000 unrelated keys pointing outside the window. Measurements are median
+server milliseconds from three `debug` requests per query, excluding browser
+and network latency. They describe this fixture only.
+
+| Query | Previous | Adaptive |
+| --- | ---: | ---: |
+| `http_title.lk:Trellix AND x509_subject.lk:v6.example AND x509_issuer.lk:Trellix` | 845.22 | 31.09 |
+| `http_title.lk:Trellix OR x509_subject.lk:Trellix OR x509_issuer.lk:Trellix` | 811.41 | 35.76 |
+| `http_title.bg:trell AND x509_subject.lk:v6.example AND port:443 AND x509_issuer.lk:trellix` | 557.32 | 16.20 |
+| `port:443` | 14.65 | 14.78 |
+
+The OR query still returned 12,187 keys from SCAN. Filtering those keys before
+ownership resolution reduced pipeline executions from 12,211 to 31. A separate
+comparison of 182 synthetic queries found identical page results, timestamps,
+requested names, date bounds, pagination and exported IP lists.
 
 Before editing, identify affected producers, index keys, query consumers and date
 paths from the tables above. Record existing behavior with explicit expected UID

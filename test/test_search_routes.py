@@ -14,6 +14,7 @@ from test.search_fixtures import (
     SearchStore,
     activate,
     bulk_observations,
+    certificate,
     ingest,
     observation,
     sample_observations,
@@ -27,9 +28,33 @@ from app import app, appbuilder, views
 ROOT = "/kvsearchview"
 BOUNDS = {"from_ts": 100, "to_ts": 300}
 TRELLIX = {WEB: ["title"], SUBJECT: ["subject"], ISSUER: ["issuer"], V6: ["both"]}
+THREE_LIKES = (
+    'http_title.lk:"Portal" AND x509_subject.lk:"example.test" '
+    'AND x509_issuer.lk:"Test CA"'
+)
+MIXED_TERMS = (
+    'http_title.bg:"Example"',
+    'x509_issuer.lk:"test ca"',
+    "port:443",
+    'http_title.lk:"portal"',
+    'x509_subject.bg:"CN=www."',
+    'x509_issuer_cn:"Test CA"',
+)
 
 
-class SearchRoutesTest(TestCase):
+def portal(uid, ip, at):
+    """Make every text predicate match, leaving only the date to discriminate."""
+    return observation(
+        uid,
+        ip,
+        443,
+        at,
+        {"id": "http-title", "output": "Example Portal"},
+        certificate("www.example.test", "Test CA"),
+    )
+
+
+class SearchRoutesTest(TestCase):  # pylint: disable=too-many-public-methods
     """Drive the registered Flask routes with the installed read-only permissions."""
 
     store_factory = SearchStore
@@ -222,6 +247,24 @@ class SearchRoutesTest(TestCase):
         self.assertEqual(debug["debug"]["counts"]["returned_ips"], 4)
         self.assertGreater(debug["debug"]["kvrocks"]["pipeline_executions"], 0)
 
+    def test_debug_reports_adaptive_reads(self):
+        """A narrow exact seed lets both a broad set and a certificate use UID reads."""
+        query = "x509_subject.lk:v6 AND port:443 AND fqdn_requested:v6.example.org"
+        page = self.page(query + " debug")
+        self.assertEqual(page["results"], {V6: ["both"]})
+        debug = page["debug"]
+        steps = debug["planner"]["steps"]
+        self.assertEqual(
+            [step["strategy"] for step in steps],
+            ["smembers", "smismember", "uid_values"],
+        )
+        self.assertNotIn("SCAN", debug["kvrocks"]["commands"])
+        for step in steps:
+            self.assertGreaterEqual(step["elapsed_ms"], 0)
+            self.assertGreater(step["commands"], 0)
+            self.assertGreater(step["pipelines"], 0)
+            self.assertEqual(step["matched_uids"], 1)
+
     def test_enrichment_and_expansion(self):
         """Enrichment is IP-wide, but expanded rows and ports must match the query."""
         page = self.page(TITLE_OR_CERT)
@@ -328,6 +371,110 @@ class SearchRoutesTest(TestCase):
         self.assertEqual(last["results"], {WEB: ["lower"]})
         self.assertEqual(last["pagination"]["shown"], 3)
         self.assertFalse(last["pagination"]["has_more"])
+
+    def test_three_likes_with_explicit_timestamps(self):
+        """Only matching UIDs inside the inclusive window may contribute to an IP."""
+        ingest(self.store, bulk_observations(137))
+        ingest(
+            self.store,
+            [
+                portal("early", WEB, 99),
+                portal("lower", WEB, 100),
+                portal("upper", V6, 300),
+                portal("late", V6, 301),
+                portal("moved", SUBJECT, 200),
+            ],
+        )
+        ingest(self.store, [portal("moved", SUBJECT, 301)])
+        for suffix in ("", " AND port:443", " limit:2"):
+            with self.subTest(suffix=suffix):
+                page = self.page(THREE_LIKES + suffix + " debug")
+                self.assertEqual(page["debug"]["window"], BOUNDS)
+                self.assertEqual(page["results"], {WEB: ["lower"], V6: ["upper"]})
+                self.assertEqual(page["timestamps"][WEB]["max_seen"], 100)
+                self.assertEqual(page["timestamps"][V6]["max_seen"], 300)
+        # Exports use interval overlap. The replay still overlaps [100, 300].
+        self.assertEqual(self.export(THREE_LIKES), sorted([WEB, SUBJECT, V6]))
+
+    def test_mixed_terms_across_lengths_and_orders(self):
+        """Check each predicate matters, even after reordering or narrowing the scope."""
+        ingest(self.store, bulk_observations(137))
+        ingest(self.store, [portal("match", V6, 250), portal("old", WEB, 99)])
+        expected = {V6: ["match"]}
+        for size in range(1, len(MIXED_TERMS) + 1):
+            terms = MIXED_TERMS[:size]
+            for order in dict.fromkeys((terms, terms[::-1])):
+                query = " AND ".join(order)
+                with self.subTest(query=query):
+                    self.assertEqual(self.page(query + " debug")["results"], expected)
+                    self.assertEqual(self.export(query), [V6])
+
+        # A match for the wrong port on the same IP must not complete the AND.
+        misses = (
+            "http_title.bg:portal",
+            "x509_issuer.lk:trellix",
+            "port:25",
+            "http_title.lk:admin",
+            "x509_subject.bg:www",
+            'x509_issuer_cn:"Trellix CA"',
+        )
+        for index, replacement in enumerate(misses):
+            terms = list(MIXED_TERMS)
+            terms[index] = replacement
+            query = " AND ".join(terms)
+            with self.subTest(query=query):
+                self.assertEqual(self.page(query)["results"], {})
+
+    def test_mixed_groups_and_header_fallback(self):
+        """Keep both OR branches when a header predicate needs the legacy matcher."""
+        ingest(self.store, [portal("match", V6, 250)])
+        mixed = " AND ".join(MIXED_TERMS)
+        header = "http_header:x-test AND http_headval:x-test.lk:build AND http_title.bg:admin"
+        query = f"({mixed}) OR ({header})"
+        for suffix, expected in (
+            ("", {WEB: ["title"], V6: ["match"]}),
+            (" AND NOT http_title.lk:trellix", {V6: ["match"]}),
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.page(query + suffix)["results"], expected)
+                self.assertEqual(self.export(query + suffix), sorted(expected))
+
+    def test_substrings_with_since_and_continuation(self):
+        """Keep the original UTC range across midnight, including with a total cap."""
+        start = 1735689600  # 2025-01-01 00:00:00 UTC
+        midnight = start + 86400
+        end = midnight + 86399
+        ingest(
+            self.store,
+            [
+                portal("early", NEIGHBOR, start - 1),
+                portal("lower", WEB, start),
+                portal("upper", V6, end),
+                portal("late", SUBJECT, end + 1),
+            ],
+        )
+        mixed = " AND ".join(MIXED_TERMS)
+        for query in (THREE_LIKES, THREE_LIKES + " limit:2", mixed, mixed + " limit:2"):
+            with self.subTest(query=query), patch.object(
+                views, "datetime", wraps=datetime
+            ) as clock:
+                clock.now.return_value = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+                first = self.page(
+                    query + " AND since:1 debug",
+                    from_ts=None,
+                    to_ts=None,
+                )
+                self.assertEqual(first["results"], {V6: ["upper"]})
+                self.assertEqual(
+                    first["debug"]["window"], {"from_ts": midnight, "to_ts": end}
+                )
+                clock.now.return_value = datetime(2025, 1, 3, 1, tzinfo=timezone.utc)
+                last = self.next_page(first)
+                self.assertEqual(last["results"], {WEB: ["lower"]})
+                self.assertEqual(
+                    last["debug"]["window"], {"from_ts": start, "to_ts": midnight - 1}
+                )
+                self.assertFalse(last["pagination"]["has_more"])
 
     def test_empty_window_can_continue(self):
         """The browser must be able to advance even if the latest day is empty."""

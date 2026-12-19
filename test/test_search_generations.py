@@ -12,6 +12,7 @@ from test.test_kvrocks_search import (
 )
 from kvrocks_document_index import DOCUMENT_FIELDS
 from search_debug import SearchDiagnostics
+from search_plan import CandidatePlanner
 
 # Exercise the private view boundary with an explicitly pinned test generation.
 # pylint: disable=protected-access
@@ -188,6 +189,91 @@ class GenerationSearchTest(TestCase):
             self.check_cost(f"{field}.lk:needle", scope, {"0"}, budget)
             self.check_cost(f"{field}.lk:absent", scope, set(), budget)
 
+    def test_exact_intersection_probes_only_survivors(self):
+        """Bound each SMISMEMBER and each pipeline, even for an inherited value."""
+        selected = {str(i) for i in range(5001)}
+        self.posting("tag:product:rare", *selected)
+        broad = {str(i) for i in range(1, 6000)}
+        self.posting("tag:proto:tls", *broad, generation="parent")
+        query = "tag:proto:tls AND tag:product:rare"
+        self.assertEqual(self.match(query, selected | {"outside"}), selected & broad)
+        key = generation_prefix("parent") + "tag:proto:tls"
+        probes = []
+        for _, batch in self.store.batches:
+            requests = [cmd for cmd in batch if cmd[1] == key and cmd[0] != "count"]
+            self.assertLessEqual(len(requests), 10)
+            for name, _, *uids in requests:
+                self.assertEqual(name, "members")
+                self.assertLessEqual(len(uids), 500)
+                probes.extend(uids)
+        self.assertCountEqual(probes, selected)
+
+    def test_repeated_exact_across_branches_and_batches(self):
+        """A narrow first branch cannot poison a repeated membership lookup."""
+        self.posting("port:443", "a")
+        self.posting("port:80", "b")
+        self.posting("port:25", "c")
+        self.posting("tag:proto:tls", "a", "b", "outside", "extra")
+        query = "port:443 tag:proto:tls OR port:80 tag:proto:tls OR port:25"
+        self.assertEqual(self.match(query, {"a", "b"}), {"a", "b"})
+        planner = CandidatePlanner(self.indexer, self.view.parse_query(query)[0])
+        self.assertEqual(planner.execute_batch(["a", "b"]), {"a", "b"})
+        self.assertEqual(planner.execute_batch(["c"]), {"c"})
+
+    def test_certificate_pairs_and_forward_fallback(self):
+        """Incomplete or inconsistent reverse values must retry the whole scope."""
+        scope = {str(i) for i in range(129)}
+        prefix = generation_prefix("active")
+        self.posting("x509_subject:cn=example", *scope)
+        for uid in scope:
+            self.posting(f"coverage:{uid}")
+            self.store.strings[prefix + f"coverage:{uid}"] = "v1"
+            self.posting(f"x509_subjects:{uid}", "cn=example")
+        query = "x509_subject.lk:example"
+        self.check_cost(query, scope, scope, Budget(280, 14, 0))
+        for stale in (set(), {"cn=stale"}):
+            with self.subTest(stale=stale):
+                self.store.sets[prefix + "x509_subjects:42"] = stale
+                self.store.scans.clear()
+                self.assertEqual(self.match(query, scope), scope)
+                self.assertTrue(self.store.scans)
+
+    def test_batch_substring_cache_stores_keys_only(self):
+        """Only visible keys survive between batches, not the previous UID matches."""
+        self.posting("x509_subject:cn=example", "a", "b", generation="parent")
+        self.posting("x509_subject:cn=example2", "deleted", generation="parent")
+        self.posting("x509_subject:cn=example2")
+        criteria = self.view.parse_query("x509_subject.lk:example")[0]
+        planner = CandidatePlanner(self.indexer, criteria)
+        self.assertEqual(planner.execute_batch(["a"]), {"a"})
+        self.assertEqual(planner.execute_batch(["b", "deleted"]), {"b"})
+        self.assertEqual(len(self.store.scans), 2)
+
+    def test_prefix_reordering_preserves_forward_only_match(self):
+        """Reducing a large window below 128 cannot hide a missing title pair."""
+        self.posting("http_server:nginx", "0")
+        self.posting("http_title:portal", "0", generation="parent")
+        self.posting("coverage:0")
+        self.store.strings[generation_prefix("active") + "coverage:0"] = "v1"
+        query = "http_title.lk:portal AND http_server.bg:ng"
+        self.assertEqual(self.match(query, {str(i) for i in range(129)}), {"0"})
+
+    def test_batched_debug_accumulates_without_retaining_steps(self):
+        """Keep per-predicate costs even when a later batch short-circuits."""
+        self.posting("port:443", "a", "outside")
+        self.posting("x509_subject:cn=example", "a")
+        criteria = self.view.parse_query("port:443 x509_subject.lk:example")[0]
+        with ExitStack() as cleanup:
+            stats = SearchDiagnostics(cleanup)
+            stats.instrument(self.indexer.r)
+            planner = CandidatePlanner(self.indexer, criteria, diagnostics=stats)
+            self.assertEqual(planner.execute_batch(["a"]), {"a"})
+            self.assertEqual(planner.execute_batch(["b"]), set())
+        self.assertEqual(len(stats.planner["steps"]), 1)
+        totals = stats.planner["batch_totals"]
+        self.assertEqual(totals["p1"]["smismember"]["calls"], 2)
+        self.assertEqual(totals["p2"]["substring_scan"]["calls"], 1)
+
     def test_catalogue_command_budgets(self):
         """Bound current costs on 1,000 values per field, split over two generations."""
         for field in CATALOGUES:
@@ -202,15 +288,13 @@ class GenerationSearchTest(TestCase):
         self.check_cost(TITLE_OR_CERT, set(), set(), Budget(0, 0, 0))
         self.check_cost("http_title:trellix", scope, {"0"}, Budget(4, 4, 0))
         self.check_cost("http_title.bg:trell", scope, {"0"}, Budget(6, 4, 2))
-        # Current fallback visits 500 active and 500 inherited keys per field,
-        # i.e. 1,500 ownership probes. Tighten these ceilings after prefiltering.
+        # Only matching keys need ownership probes, even without UID coverage.
         for field in CATALOGUES:
-            self.check_cost(f"{field}.lk:trellix", scope, {"0"}, Budget(1504, 1502, 2))
-        self.check_cost(TITLE_OR_CERT, scope, {"0"}, Budget(4512, 4506, 6))
-        self.check_cost("x509_subject.lk:absent", {"0"}, set(), Budget(1502, 1500, 2))
+            self.check_cost(f"{field}.lk:trellix", scope, {"0"}, Budget(9, 6, 2))
+        self.check_cost(TITLE_OR_CERT, scope, {"0"}, Budget(27, 18, 6))
+        self.check_cost("x509_subject.lk:absent", {"0"}, set(), Budget(5, 3, 2))
         self.check_cost(
-            "http_title.bg:other-", scope, scope - {"0"}, Budget(4000, 3998, 2)
+            "http_title.bg:other-", scope, scope - {"0"}, Budget(2200, 325, 2)
         )
-        # Without a date scope the export planner also reads every posting to
-        # seed the search. Guard that path independently of the page budget.
-        self.check_cost("x509_subject.lk:trellix", None, {"0"}, Budget(5506, 5502, 4))
+        # A standalone export predicate should not seed from unrelated postings.
+        self.check_cost("x509_subject.lk:trellix", None, {"0"}, Budget(5, 3, 2))
