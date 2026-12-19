@@ -28,6 +28,7 @@ try:
         read_json,
         write_json,
     )
+    from .index_revision_compat import same_parser_code
     from .tag_reconciliation import RulePlan, code_revision, fingerprint
     from .result_parser import parse_json, prepare_kvrocks_document
 except ImportError:
@@ -48,6 +49,7 @@ except ImportError:
         read_json,
         write_json,
     )
+    from index_revision_compat import same_parser_code
     from tag_reconciliation import RulePlan, code_revision, fingerprint
     from result_parser import parse_json, prepare_kvrocks_document
 
@@ -636,6 +638,28 @@ def journal_id(job):
     return job.get("journal_id", job["id"])
 
 
+PARSER_CHANGED = "Parser changed: resume with the original code before upgrading"
+
+
+def resumable_parser_block(raw, job, desired):
+    """Only reopen an exact parser mismatch after a compatible build is installed."""
+    if (
+        job.get("phase") != "blocked"
+        or job.get("message") != PARSER_CHANGED
+        or not job.get("id")
+        or not processing_revision(job)
+    ):
+        return False
+    inputs = read_json(raw, "g:" + job["id"] + ":inputs", {})
+    frozen = inputs.get("snapshot") or job.get("snapshot") or {}
+    return bool(
+        frozen.get("code")
+        and frozen.get("revision") == processing_revision(job)
+        and same_parser_code(frozen["code"], desired.get("code"))
+        and frozen.get("parser") == desired.get("parser")
+    )
+
+
 def processing_revision(job):
     """Read either compact job metadata or the original inline snapshot format."""
     return job.get("snapshot_revision") or job.get("snapshot", {}).get("revision")
@@ -826,7 +850,7 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
             and not self.job["full"]
             and not self.job.get("uses_meilisearch", False)
             and self.job["phase"] != "reparsing"
-            and previous["code"] == current["code"]
+            and same_parser_code(previous["code"], current["code"])
             and previous["parser"] == current["parser"]
             and not self.plan.needs_nse_source(previous={})
         )
@@ -837,7 +861,8 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
         return (
             desired
             and desired["revision"] != current["revision"]
-            and desired["code"] == current["code"]
+            and same_parser_code(desired["code"], current["code"])
+            and desired["rules"] != current["rules"]
             and desired["parser"] == current["parser"]
         )
 
@@ -920,6 +945,7 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
                     (
                         processing_revision(job)
                         and desired.get("revision") != processing_revision(job)
+                        and not resumable_parser_block(self.raw, job, desired)
                     )
                     or force_full
                 )
@@ -929,10 +955,8 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
             )
             if job and not (replace_blocked or replace_fast):
                 self.restore_job(job)
-                if job["snapshot"]["code"] != code_revision():
-                    raise SnapshotInvalid(
-                        "Parser changed: resume with the original code before upgrading"
-                    )
+                if not same_parser_code(job["snapshot"]["code"], code_revision()):
+                    raise SnapshotInvalid(PARSER_CHANGED)
             else:
                 previous = read_json(self.raw, "published")
                 if not desired or (
@@ -960,7 +984,7 @@ class ReconciliationWorker:  # pylint: disable=too-many-instance-attributes
         if self.job["full"]:
             return ["all_uids", "@meili"]
         previous = self.job.get("previous") or {}
-        if previous.get("code") != self.job["snapshot"]["code"]:
+        if not same_parser_code(previous.get("code"), self.job["snapshot"]["code"]):
             return ["all_uids"]
         if previous.get("parser") != self.job["snapshot"]["parser"]:
             return ["all_uids"]

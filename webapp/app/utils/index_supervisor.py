@@ -14,6 +14,7 @@ from app.utils.index_reconciliation import (
     has_rule_drift,
     processing_revision,
     queue_snapshot,
+    resumable_parser_block,
     state_directory,
 )
 from app.utils.index_source_recovery import MISSING_SOURCES, requeue_orphan_exclusion
@@ -95,8 +96,10 @@ class IndexSupervisor:
         pending = snapshot.get("revision") != published.get("revision")
         pending = pending or force_full
         backfill_pending = bool(published) and self.raw.get(BACKFILL_DONE) != "1"
+        resume_parser = resumable_parser_block(self.raw, job, snapshot)
         if (
-            job.get("phase") == "blocked"
+            not resume_parser
+            and job.get("phase") == "blocked"
             and snapshot.get("revision") == processing_revision(job)
             and not force_full
         ):
@@ -115,7 +118,8 @@ class IndexSupervisor:
             not force_full
             and not backfill_pending
             and max(
-                float(job.get("retry_at") or 0), float(failure.get("retry_at") or 0)
+                0 if resume_parser else float(job.get("retry_at") or 0),
+                float(failure.get("retry_at") or 0),
             )
             > time.time()
         ):

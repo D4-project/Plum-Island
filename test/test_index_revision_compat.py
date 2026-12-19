@@ -1,11 +1,32 @@
 """Frozen parser revisions survive only an explicitly compatible storage fix."""
 
+import os
+import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from test.test_reimport_history import MemoryStore
+from test.test_tag_reconciliation import snapshot
+from unittest.mock import Mock, patch
 
-from app.utils.index_revision_compat import compatible_code_revision
-from app.utils.tag_reconciliation import code_revision
+from app.utils.index_generations import ACTIVE, read_json, write_json
+from app.utils.index_reconciliation import (
+    PARSER_CHANGED,
+    ReconciliationWorker,
+    SnapshotInvalid,
+    coverage_profile,
+)
+from app.utils.index_revision_compat import (
+    REQUESTED_HISTORY_REVISION,
+    compatible_code_revision,
+)
+from app.utils.index_supervisor import IndexSupervisor
+from app.utils.tag_reconciliation import RulePlan, code_revision
+
+SEARCH_BUILD = (
+    "ec7f73c5483c2c7c8d03d60cfbc2b10bcfbe7c6b9b2d7b39b1a2126ffcb6e6c8"
+    "fcefca30e237c8d18c188c6aa543592fce951f25f19db86459dead19a7faf488"
+)
 
 PRE_COPY_FIX_REVISION = (
     "0b328bca199730c3db289ebc6a7ea7ad835418f48b32102006d186c7622032f907"
@@ -74,6 +95,7 @@ class StorageRevisionTest(unittest.TestCase):
         current_revision = code_revision()
         for changed in (
             "result_parser.py",
+            "kvrocks.py",
             "index_generations.py",
             "kvrocks_document_index.py",
         ):
@@ -94,3 +116,99 @@ class StorageRevisionTest(unittest.TestCase):
     def test_unknown_builds_are_not_aliased(self):
         """Compatibility is exact, never a global parser-version bypass."""
         self.assertEqual(compatible_code_revision("another-build"), "another-build")
+
+
+class SearchCheckpointTest(unittest.TestCase):
+    """Reproduce a worker blocked by a read-only Search deployment."""
+
+    def setUp(self):
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        self.enterContext(patch.dict(os.environ, {"PLUM_INDEX_STATE_DIR": directory}))
+        self.rules = [("one", "port:443", ["proto:https"])]
+        self.current = snapshot(self.rules)
+        self.raw = MemoryStore()
+        self.raw.set(ACTIVE, "live")
+
+    def freeze(self, build, message=PARSER_CHANGED):
+        """Persist the compact checkpoint and immutable inputs separately."""
+        with patch("app.utils.tag_reconciliation.code_revision", return_value=build):
+            frozen = snapshot(self.rules)
+        write_json(
+            self.raw,
+            "g:stage:inputs",
+            {
+                "snapshot": frozen,
+                "previous": self.current,
+                "candidate_sources": ["all_uids"],
+            },
+        )
+        write_json(
+            self.raw,
+            "job",
+            {
+                "id": "stage",
+                "phase": "blocked",
+                "message": message,
+                "snapshot_revision": frozen["revision"],
+                "candidate_source": 1,
+                "cursor": 77,
+                "processed": 42,
+                "journal_offset": 11,
+                "pending_uids": ["next"],
+                "scan_complete": False,
+                "full": False,
+                "retry_at": time.time() + 3600,
+            },
+        )
+        return frozen
+
+    def test_search_builds_keep_frozen_rules_and_positions(self):
+        """Both sides of the deployment resume even with a newer desired rule."""
+        self.assertEqual(code_revision(), REQUESTED_HISTORY_REVISION)
+        for build in (REQUESTED_HISTORY_REVISION, SEARCH_BUILD):
+            for desired in (
+                self.current,
+                snapshot(self.rules + [("two", "port:22", ["proto:ssh"])]),
+            ):
+                with self.subTest(build=build, desired=desired["revision"]):
+                    frozen = self.freeze(build)
+                    before = read_json(self.raw, "job")
+                    with patch("app.utils.index_supervisor.subprocess.Popen") as launch:
+                        IndexSupervisor(self.raw, {}).tick(desired)
+                        launch.assert_called_once()
+                    worker = ReconciliationWorker(self.raw, Mock())
+                    self.assertTrue(worker.start())
+                    self.assertEqual(worker.job["snapshot"], frozen)
+                    self.assertEqual(read_json(self.raw, "desired"), desired)
+                    self.assertEqual(self.raw.get(ACTIVE), "live")
+                    self.assertFalse(worker.plan.changed)
+                    self.assertTrue(worker.plan.covered(coverage_profile(self.current)))
+                    self.assertTrue(
+                        RulePlan(self.current).covered(coverage_profile(frozen))
+                    )
+                    resumed = read_json(self.raw, "job")
+                    self.assertEqual(resumed["phase"], "scanning")
+                    for key in (
+                        "id",
+                        "cursor",
+                        "processed",
+                        "journal_offset",
+                        "pending_uids",
+                    ):
+                        self.assertEqual(resumed[key], before[key])
+
+    def test_incompatible_code_and_other_blocks_stay_protected(self):
+        """Neither an unrelated block nor unknown code qualifies for the retry."""
+        with patch("app.utils.index_supervisor.subprocess.Popen") as launch:
+            self.freeze(REQUESTED_HISTORY_REVISION, "Invalid rule")
+            IndexSupervisor(self.raw, {}).tick(self.current)
+            unknown = self.freeze("unknown")
+            IndexSupervisor(self.raw, {}).tick(self.current)
+            launch.assert_not_called()
+        # With no newer desired revision the worker must reject a direct resume.
+        write_json(self.raw, "desired", unknown)
+        with self.assertRaisesRegex(SnapshotInvalid, "Parser changed"):
+            ReconciliationWorker(self.raw, Mock()).start()
+        self.assertEqual(self.raw.get(ACTIVE), "live")

@@ -365,6 +365,17 @@ to become blocked: a new desired revision starts fresh staging without mixing
 code versions. Backend failures retain the active generation and retry. Failed
 publication acknowledgements are checked against the durable active pointer.
 
+The adaptive Search release (`33a51b4`) changed the fingerprint of a shared
+Kvrocks module without changing parser output. The compatibility fix recognizes
+the exact builds before and after that release. If a checkpoint still reports
+`Parser changed`, restart the updated controller and scheduler normally.
+When the frozen build and parser settings match again, the supervisor can
+restart the worker at the next tick without waiting for the old parser error
+deadline. The worker verifies its own build before continuing. Pending rule
+changes still follow the normal supersession policy. No forced rebuild is
+needed for this fingerprint change. The missing-source queue is independent
+and is retried in batches after reconciliation completes.
+
 Jobs created by the earlier inline-snapshot format upgrade automatically. Their
 original rules and journal remain frozen; an old scan cursor is replanned before
 replay. Completed jobs and blocked jobs superseded by corrected inputs do not

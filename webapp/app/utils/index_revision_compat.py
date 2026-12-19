@@ -5,6 +5,12 @@ evaluator or other fingerprinted file falls back to its new revision as usual.
 Do not add a general bypass: frozen jobs and published coverage depend on this.
 """
 
+# The requested-history writer deployed before the adaptive Search reader.
+REQUESTED_HISTORY_REVISION = (
+    "f0f2f4b113e6dc439def5e3783adc9326e21c989d43c3e0008fd084fb70f7882"
+    "0941194bace8c6d6ea88b870ebf4361ccf3500155eb3e9d2de78b949883920c9"
+)
+
 TRIMMED_VALUE_REVISION = (
     "2a5fc881e0be523ffb82ed06cc3cbf77c0b558b8ee2489661b8e2b96a95b92dc"
     "5dcbe34eb545ae3439a68918375d1ee2bdf21243f8e45fa0f16eff35b566c7b8"
@@ -13,6 +19,17 @@ TRIMMED_VALUE_REVISION = (
 # COPY now skips absent source keys, preserving the previously intended empty
 # field/tombstone semantics. Rules, parser output and stored formats are unchanged.
 STORAGE_COMPATIBLE_REVISIONS = {
+    # Compatible checkpoint recovery changes revision comparisons only.
+    (
+        "a8d34ec6041187039bd15c4ae7eaef549af36847bf511ea2320a8c1ef8d2d589"
+        "dae1dcc3544e2a14f795ff6c659ce31ca42cb31b2be3651380f312f0875a232f"
+    ): REQUESTED_HISTORY_REVISION,
+    # 33a51b4 changed Kvrocks search reads only. It may already have written
+    # its own fingerprint into frozen jobs and capture coverage.
+    (
+        "ec7f73c5483c2c7c8d03d60cfbc2b10bcfbe7c6b9b2d7b39b1a2126ffcb6e6c8"
+        "fcefca30e237c8d18c188c6aa543592fce951f25f19db86459dead19a7faf488"
+    ): REQUESTED_HISTORY_REVISION,
     # Web server name validation runs only when authoring rules. Existing
     # rule evaluation, frozen inputs and document coverage are identical.
     (
@@ -160,3 +177,8 @@ STORAGE_COMPATIBLE_REVISIONS = {
 def compatible_code_revision(revision):
     """Keep frozen work resumable only for an explicitly reviewed whole build."""
     return STORAGE_COMPATIBLE_REVISIONS.get(revision, revision)
+
+
+def same_parser_code(left, right):
+    """Compare persisted snapshots without rewriting their frozen revisions."""
+    return compatible_code_revision(left) == compatible_code_revision(right)

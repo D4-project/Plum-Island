@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 try:
-    from .index_revision_compat import compatible_code_revision
+    from .index_revision_compat import compatible_code_revision, same_parser_code
     from .search_query import iter_criteria
     from .tagrules import (
         analyze_header_dependencies,
@@ -21,7 +21,7 @@ try:
     )
     from .result_parser import has_indexed_tls_certificate
 except ImportError:
-    from index_revision_compat import compatible_code_revision
+    from index_revision_compat import compatible_code_revision, same_parser_code
     from search_query import iter_criteria
     from tagrules import (
         analyze_header_dependencies,
@@ -146,7 +146,9 @@ class RulePlan:
             for rule_id, rule in self.snapshot["rules"].items()
             if before.get(rule_id) != rule
         }
-        if previous and previous.get("code") != self.snapshot["code"]:
+        if previous and not same_parser_code(
+            previous.get("code"), self.snapshot["code"]
+        ):
             self.changed = set(self.rules)
         # Removed producers can change the truth of positive AND NOT predicates.
         removed_tags = {
@@ -199,7 +201,9 @@ class RulePlan:
 
     def covered(self, coverage):
         """Reuse capture fields only when their parser matches the validated plan."""
-        if not coverage or coverage.get("code") != self.snapshot["code"]:
+        if not coverage or not same_parser_code(
+            coverage.get("code"), self.snapshot["code"]
+        ):
             return False
         previous = coverage["parser"]
         current = self.snapshot["parser"]

@@ -23,6 +23,7 @@ from app.utils.index_generations import (
     read_json,
     write_json,
 )
+from app.utils.index_revision_compat import same_parser_code
 from app.utils.index_retry import retry_delay, transient_error
 from app.utils.index_reconciliation import (
     ReconciliationWorker,
@@ -379,7 +380,7 @@ class PacedReconciliationWorker(ReconciliationWorker):
             self.load.uses_meilisearch = (
                 self.job.get("uses_meilisearch", False)
                 or self.job["full"]
-                or previous.get("code") != snapshot["code"]
+                or not same_parser_code(previous.get("code"), snapshot["code"])
                 or previous.get("parser") != snapshot["parser"]
                 or self.plan.needs_nse_source(previous={})
             )
